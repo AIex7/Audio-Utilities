@@ -495,79 +495,98 @@ def discover_files(paths: list[str], recursive: bool) -> list[Path]:
     return files
 
 
-def process_file(path: Path, target_dbtp: float, dry_run: bool) -> None:
-    probe = probe_file(path)
-    audio_stream = get_audio_stream(probe)
-    if not audio_stream:
-        print(f"[SKIP] {path} (no audio stream)")
+def process_folder(dir_path: Path, files: list[Path], target_dbtp: float, dry_run: bool) -> None:
+    """Measure max True Peak across all eligible files in dir_path and apply one uniform gain."""
+    eligible: list[tuple[Path, dict, dict, float]] = []
+
+    for path in files:
+        probe = probe_file(path)
+        audio_stream = get_audio_stream(probe)
+        if not audio_stream:
+            print(f"[SKIP] {path} (no audio stream)")
+            continue
+
+        ext = path.suffix.lower()
+        codec = audio_stream.get("codec_name", "")
+        if ext == ".m4a" and codec != "alac":
+            print(f"[SKIP] {path} (m4a codec is '{codec}', not alac)")
+            continue
+
+        dest_wav = path.with_suffix(".wav")
+        if dest_wav != path and dest_wav.exists():
+            print(f"[SKIP] {path} (destination already exists: {dest_wav.name})")
+            continue
+
+        true_peak = measure_true_peak(path)
+        eligible.append((path, probe, audio_stream, true_peak))
+
+    if not eligible:
         return
 
-    ext = path.suffix.lower()
-    codec = audio_stream.get("codec_name", "")
-
-    if ext == ".m4a" and codec != "alac":
-        print(f"[SKIP] {path} (m4a codec is '{codec}', not alac)")
-        return
-
-    dest_wav = path.with_suffix(".wav")
-    if dest_wav != path and dest_wav.exists():
-        print(f"[SKIP] {path} (destination already exists: {dest_wav.name})")
-        return
-
-    true_peak = measure_true_peak(path)
-    gain_db = target_dbtp - true_peak
+    max_true_peak = max(item[3] for item in eligible)
+    gain_db = target_dbtp - max_true_peak
 
     if gain_db >= 0.0:
-        print(f"[OK]   {path} (True Peak: {true_peak:+.2f} dBTP <= {target_dbtp:+.2f} dBTP, no change needed)")
+        print(
+            f"[OK]   {dir_path} ({len(eligible)} file(s), max True Peak: "
+            f"{max_true_peak:+.2f} dBTP <= {target_dbtp:+.2f} dBTP, no change needed)"
+        )
         return
 
     applied_gain_db = round(gain_db, 4)
     print(
-        f"[PROC] {path} -> {dest_wav.name} "
-        f"(codec={codec} -> {OUTPUT_CODEC}, True Peak={true_peak:+.2f} dBTP -> applying {applied_gain_db:+.4f} dB)"
+        f"[DIR]  {dir_path} ({len(eligible)} file(s), max True Peak: "
+        f"{max_true_peak:+.2f} dBTP -> applying uniform {applied_gain_db:+.4f} dB)"
     )
 
-    if dry_run:
-        return
+    for path, probe, audio_stream, true_peak in eligible:
+        codec = audio_stream.get("codec_name", "")
+        dest_wav = path.with_suffix(".wav")
+        print(
+            f"  [PROC] {path.name} -> {dest_wav.name} "
+            f"(codec={codec} -> {OUTPUT_CODEC}, track peak={true_peak:+.2f} dBTP, gain={applied_gain_db:+.4f} dB)"
+        )
+        if dry_run:
+            continue
 
-    tmp_out = path.with_name(f"{path.stem}{TMP_MARKER}.wav")
-    cmd = build_ffmpeg_cmd(path, tmp_out, applied_gain_db)
+        tmp_out = path.with_name(f"{path.stem}{TMP_MARKER}.wav")
+        cmd = build_ffmpeg_cmd(path, tmp_out, applied_gain_db)
 
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode != 0:
-            raise RuntimeError(f"ffmpeg failed ({proc.returncode}): {proc.stderr.strip()}")
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise RuntimeError(f"ffmpeg failed ({proc.returncode}): {proc.stderr.strip()}")
 
-        copy_tags_to_wav(path, tmp_out, probe)
+            copy_tags_to_wav(path, tmp_out, probe)
 
-        passed, clip_out = check_afclip(tmp_out)
-        if not passed:
-            raise RuntimeError(f"afclip check failed on {tmp_out}:\n{clip_out}")
+            passed, clip_out = check_afclip(tmp_out)
+            if not passed:
+                raise RuntimeError(f"afclip check failed on {tmp_out}:\n{clip_out}")
 
-        null_ok, null_info = verify_null_test(path, tmp_out, applied_gain_db, audio_stream)
-        if not null_ok:
-            raise RuntimeError(f"null-test verification failed on {tmp_out}: {null_info}")
+            null_ok, null_info = verify_null_test(path, tmp_out, applied_gain_db, audio_stream)
+            if not null_ok:
+                raise RuntimeError(f"null-test verification failed on {tmp_out}: {null_info}")
 
-        trash_file(path)
-        shutil.move(str(tmp_out), str(dest_wav))
-        print(f"[DONE] {dest_wav} (afclip clean; {null_info}; original moved to Trash)")
+            trash_file(path)
+            shutil.move(str(tmp_out), str(dest_wav))
+            print(f"  [DONE] {dest_wav.name} (afclip clean; {null_info}; original moved to Trash)")
 
-    except Exception as exc:
-        print(f"[FAIL] {path}: {exc}", file=sys.stderr)
-        if tmp_out.exists():
-            try:
-                trash_file(tmp_out)
-                print(f"[FAIL] Trashed failed output: {tmp_out}", file=sys.stderr)
-            except Exception as trash_exc:
-                print(f"[FAIL] Also failed to trash {tmp_out}: {trash_exc}", file=sys.stderr)
-        sys.exit(1)
+        except Exception as exc:
+            print(f"[FAIL] {path}: {exc}", file=sys.stderr)
+            if tmp_out.exists():
+                try:
+                    trash_file(tmp_out)
+                    print(f"[FAIL] Trashed failed output: {tmp_out}", file=sys.stderr)
+                except Exception as trash_exc:
+                    print(f"[FAIL] Also failed to trash {tmp_out}: {trash_exc}", file=sys.stderr)
+            sys.exit(1)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Attenuate WAV, AIFF/AIF, FLAC, and ALAC (.m4a) files to a target True Peak "
-            "(default -1.0 dBTP), outputting 32-bit float WAV with tags preserved."
+            "Attenuate WAV, AIFF/AIF, FLAC, and ALAC (.m4a) files per folder to a target True Peak "
+            "(default -1.0 dBTP), outputting 32-bit float WAV with uniform folder gain and tags preserved."
         )
     )
     parser.add_argument(
@@ -604,8 +623,12 @@ def main() -> None:
         print("No matching .wav, .aiff, .aif, .flac, or .m4a files found.")
         return
 
+    files_by_dir: dict[Path, list[Path]] = {}
     for f in files:
-        process_file(f, target_dbtp=args.target, dry_run=args.dry_run)
+        files_by_dir.setdefault(f.parent, []).append(f)
+
+    for dir_path, dir_files in files_by_dir.items():
+        process_folder(dir_path, dir_files, target_dbtp=args.target, dry_run=args.dry_run)
 
 
 if __name__ == "__main__":
