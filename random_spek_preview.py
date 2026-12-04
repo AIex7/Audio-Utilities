@@ -2,7 +2,6 @@
 # /// script
 # requires-python = ">=3.9"
 # dependencies = [
-#   "mutagen",
 #   "pillow",
 # ]
 # ///
@@ -15,13 +14,16 @@ from __future__ import annotations
 
 import argparse
 import random
+import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
-import mutagen
 from PIL import Image, ImageDraw, ImageFont
+
+BITRATE_RE = re.compile(r"bit rate:\s*(\d+)\s*bits per second", re.IGNORECASE)
+DATA_FORMAT_RE = re.compile(r"Data format:\s*\d+\s*ch,\s*[0-9.]+\s*Hz,\s*([^\s,(]+)", re.IGNORECASE)
 
 AUDIO_EXTS = {".mp3", ".m4a"}
 
@@ -75,16 +77,25 @@ def read_codec_and_bitrate(path: Path) -> tuple[str, int | None]:
     codec = path.suffix.lower().lstrip(".").upper()
     kbps: int | None = None
     try:
-        info = mutagen.File(path)
-        if info and info.info:
-            if getattr(info.info, "bitrate", 0):
-                kbps = round(info.info.bitrate / 1000)
-            raw_codec = str(getattr(info.info, "codec", "") or "").lower()
-            if path.suffix.lower() == ".m4a":
-                if "alac" in raw_codec:
+        res = subprocess.run(
+            ["afinfo", str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0:
+            fmt_match = DATA_FORMAT_RE.search(res.stdout)
+            if fmt_match:
+                raw_fmt = fmt_match.group(1).lower()
+                if "alac" in raw_fmt:
                     codec = "ALAC"
-                elif raw_codec:
+                elif "aac" in raw_fmt:
                     codec = "AAC"
+                elif "mp3" in raw_fmt:
+                    codec = "MP3"
+            br_match = BITRATE_RE.search(res.stdout)
+            if br_match:
+                kbps = round(int(br_match.group(1)) / 1000)
     except Exception:
         pass
     return codec, kbps
