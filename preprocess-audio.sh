@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+VBRQ=109
+for arg in "$@"; do
+  case "$arg" in
+    --high)
+      VBRQ=127
+      ;;
+    *)
+      echo "Usage: $(basename "$0") [--high]" >&2
+      exit 1
+      ;;
+  esac
+done
+
+echo "Preprocessing audio (AAC True VBR: vbrq=$VBRQ)"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 python3 "$SCRIPT_DIR/convert_ape_to_flac.py"
@@ -11,7 +26,7 @@ uv run "$SCRIPT_DIR/extract_flac_covers.py"
 python3 "$SCRIPT_DIR/normalize_cover_images.py"
 python3 "$SCRIPT_DIR/optimize_images.py"
 
-uv run "$SCRIPT_DIR/convert_lossless_to_aac.py" --vbrq 109
+uv run "$SCRIPT_DIR/convert_lossless_to_aac.py" --vbrq "$VBRQ"
 
 uv run "$SCRIPT_DIR/embed_and_trash_cover.py"
 
