@@ -7,11 +7,12 @@ python3 "$SCRIPT_DIR/convert_ape_to_flac.py"
 
 python3 "$SCRIPT_DIR/split_cue_flac.py"
 
-python3 "$SCRIPT_DIR/normalize_headroom.py"
+uv run "$SCRIPT_DIR/extract_flac_covers.py"
+
+uv run "$SCRIPT_DIR/normalize_headroom.py"
 
 uv run "$SCRIPT_DIR/convert_pcm_to_aac.py" --vbrq 127
 
-uv run "$SCRIPT_DIR/extract_flac_covers.py"
 python3 "$SCRIPT_DIR/normalize_cover_images.py"
 python3 "$SCRIPT_DIR/optimize_images.py"
 

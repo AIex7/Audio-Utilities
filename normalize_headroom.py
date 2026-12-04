@@ -1,23 +1,55 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = [
+#     "mutagen>=1.47.0",
+# ]
+# ///
 """
-Normalize WAV, AIFF/AIF, FLAC, and ALAC (.m4a) files to a target True Peak ceiling (default -1.0 dBTP)
-using ffmpeg's ebur128 filter, preserving format, bit depth, tags, and cover art.
-Verifies each output with macOS afclip before trashing the original and replacing it.
+Normalize WAV, AIFF/AIF, FLAC, and ALAC (.m4a) files to a target True Peak ceiling
+(default -1.0 dBTP) using ffmpeg's ebur128 filter, always outputting 32-bit float
+WAV (`pcm_f32le`) with all tags and cover art preserved as an ID3v2 chunk via mutagen.
+Verifies each output with macOS afclip and a gain-compensated null test before
+trashing the original and moving the WAV into place.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+from mutagen.aiff import AIFF
+from mutagen.flac import FLAC
+from mutagen.id3 import (
+    APIC,
+    COMM,
+    ID3,
+    TALB,
+    TBPM,
+    TCMP,
+    TCOM,
+    TCON,
+    TCOP,
+    TDRC,
+    TIT1,
+    TIT2,
+    TPE1,
+    TPE2,
+    TPOS,
+    TRCK,
+    USLT,
+)
+from mutagen.mp4 import MP4, MP4Cover
+from mutagen.wave import WAVE
+
 SUPPORTED_EXTS = {".wav", ".aiff", ".aif", ".flac", ".m4a"}
 TMP_MARKER = ".headroom_tmp"
+OUTPUT_CODEC = "pcm_f32le"
 
 
 def trash_file(path: Path) -> None:
@@ -63,10 +95,6 @@ def get_audio_stream(probe: dict) -> dict | None:
     return None
 
 
-def has_video_stream(probe: dict) -> bool:
-    return any(s.get("codec_type") == "video" for s in probe.get("streams", []))
-
-
 def measure_true_peak(path: Path) -> float:
     """Measure True Peak (dBTP) using ffmpeg's ebur128 filter."""
     proc = subprocess.run(
@@ -94,54 +122,263 @@ def measure_true_peak(path: Path) -> float:
     return float(match.group(1))
 
 
-def build_ffmpeg_cmd(src: Path, dst: Path, gain_db: float, probe: dict, audio_stream: dict) -> list[str]:
-    """Build ffmpeg command that preserves format, bit depth, tags, and cover art."""
-    ext = src.suffix.lower()
-    codec = audio_stream.get("codec_name", "")
-    sample_fmt = audio_stream.get("sample_fmt", "")
-    bits_raw = str(audio_stream.get("bits_per_raw_sample", "") or "")
-    has_pic = has_video_stream(probe)
-
-    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(src)]
+def build_ffmpeg_cmd(src: Path, dst: Path, gain_db: float) -> list[str]:
+    """Build ffmpeg command that attenuates in double precision and writes 32-bit float WAV."""
     vol_filter = f"volume={gain_db:.4f}dB:precision=double"
+    return [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        str(src),
+        "-map",
+        "0:a:0",
+        "-map_metadata",
+        "0",
+        "-af",
+        vol_filter,
+        "-c:a",
+        OUTPUT_CODEC,
+        str(dst),
+    ]
 
-    if ext == ".wav":
-        cmd += ["-map", "0:a:0", "-map_metadata", "0"]
-        cmd += ["-af", vol_filter]
-        cmd += ["-c:a", codec or "pcm_s24le"]
-    elif ext in (".aiff", ".aif"):
-        cmd += ["-map", "0", "-map_metadata", "0"]
-        cmd += ["-af", vol_filter]
-        cmd += ["-c:a", codec or "pcm_s24be"]
-        if has_pic:
-            cmd += ["-c:v", "copy"]
-        cmd += ["-write_id3v2", "1"]
-    elif ext == ".flac":
-        cmd += ["-map", "0", "-map_metadata", "0"]
-        cmd += ["-af", vol_filter]
-        cmd += ["-c:a", "flac"]
-        if sample_fmt == "s16" or bits_raw == "16":
-            cmd += ["-sample_fmt", "s16"]
-        elif sample_fmt:
-            cmd += ["-sample_fmt", "s32"]
-        if has_pic:
-            cmd += ["-c:v", "copy"]
-    elif ext == ".m4a":
-        cmd += ["-map", "0", "-map_metadata", "0"]
-        cmd += ["-af", vol_filter]
-        cmd += ["-c:a", "alac"]
-        if sample_fmt == "s16p" or bits_raw == "16":
-            cmd += ["-sample_fmt", "s16p"]
-        else:
-            cmd += ["-sample_fmt", "s32p"]
-        if has_pic:
-            cmd += ["-c:v", "copy"]
-        cmd += ["-movflags", "+faststart"]
-    else:
-        raise ValueError(f"Unsupported extension: {ext}")
 
-    cmd.append(str(dst))
-    return cmd
+def _cleaned_strs(values: object) -> list[str]:
+    if not values:
+        return []
+    if isinstance(values, (list, tuple)):
+        return [str(v).strip() for v in values if str(v).strip()]
+    text = str(values).strip()
+    return [text] if text else []
+
+
+def _format_pair(num: int, total: int) -> str:
+    if num > 0 and total > 0:
+        return f"{num}/{total}"
+    if num > 0:
+        return str(num)
+    return ""
+
+
+def _parse_int_part(raw: object, part_index: int = 0) -> int:
+    parts = str(raw).split("/", 1)
+    if part_index >= len(parts):
+        return 0
+    text = parts[part_index].strip()
+    if not text:
+        return 0
+    try:
+        value = int(text)
+    except ValueError:
+        return 0
+    return value if value > 0 else 0
+
+
+def copy_tags_to_wav(src_path: Path, wav_path: Path, probe: dict) -> None:
+    """Copy metadata tags and cover art from src_path into wav_path as an ID3v2 chunk."""
+    ext = src_path.suffix.lower()
+    wav = WAVE(wav_path)
+    if wav.tags is None:
+        wav.add_tags()
+    assert wav.tags is not None
+
+    if ext in (".aiff", ".aif", ".wav"):
+        src_id3: ID3 | None = None
+        try:
+            container = AIFF(src_path) if ext in (".aiff", ".aif") else WAVE(src_path)
+            if isinstance(container.tags, ID3) and len(container.tags) > 0:
+                src_id3 = container.tags
+        except Exception:
+            src_id3 = None
+
+        if src_id3 is not None:
+            for frame in src_id3.values():
+                wav.tags.add(frame)
+            wav.save()
+            return
+
+        # Fallback: WAV without ID3 chunk -> map ffprobe RIFF INFO tags
+        raw_tags = {
+            str(k).lower(): str(v).strip()
+            for k, v in probe.get("format", {}).get("tags", {}).items()
+            if str(v).strip()
+        }
+        riff_map = (
+            (("title",), TIT2),
+            (("artist",), TPE1),
+            (("album_artist", "albumartist"), TPE2),
+            (("album",), TALB),
+            (("composer",), TCOM),
+            (("genre",), TCON),
+            (("date", "year"), TDRC),
+            (("copyright",), TCOP),
+        )
+        for keys, frame_cls in riff_map:
+            for key in keys:
+                if key in raw_tags:
+                    wav.tags.add(frame_cls(encoding=3, text=[raw_tags[key]]))
+                    break
+        if "comment" in raw_tags:
+            wav.tags.add(COMM(encoding=3, lang="eng", desc="", text=[raw_tags["comment"]]))
+        if "track" in raw_tags:
+            wav.tags.add(TRCK(encoding=3, text=[raw_tags["track"]]))
+        if "disc" in raw_tags:
+            wav.tags.add(TPOS(encoding=3, text=[raw_tags["disc"]]))
+        wav.save()
+        return
+
+    if ext == ".flac":
+        fl = FLAC(src_path)
+        flac_text_map = (
+            (("title",), TIT2),
+            (("artist",), TPE1),
+            (("albumartist", "album artist"), TPE2),
+            (("album",), TALB),
+            (("composer",), TCOM),
+            (("genre",), TCON),
+            (("date", "year"), TDRC),
+            (("copyright",), TCOP),
+            (("grouping", "contentgroup"), TIT1),
+        )
+        for keys, frame_cls in flac_text_map:
+            for key in keys:
+                vals = _cleaned_strs(fl.get(key))
+                if vals:
+                    wav.tags.add(frame_cls(encoding=3, text=vals))
+                    break
+
+        for key in ("comment", "description"):
+            vals = _cleaned_strs(fl.get(key))
+            if vals:
+                wav.tags.add(COMM(encoding=3, lang="eng", desc="", text=[vals[0]]))
+                break
+
+        for key in ("lyrics", "unsyncedlyrics"):
+            vals = _cleaned_strs(fl.get(key))
+            if vals:
+                wav.tags.add(USLT(encoding=3, lang="eng", desc="", text=vals[0]))
+                break
+
+        trck_raw = _cleaned_strs(fl.get("tracknumber"))
+        t_num = _parse_int_part(trck_raw[0], 0) if trck_raw else 0
+        t_tot = _parse_int_part(trck_raw[0], 1) if trck_raw else 0
+        if t_tot == 0:
+            for k in ("tracktotal", "totaltracks"):
+                vals = _cleaned_strs(fl.get(k))
+                if vals:
+                    t_tot = _parse_int_part(vals[0], 0)
+                    if t_tot > 0:
+                        break
+        trck_str = _format_pair(t_num, t_tot)
+        if trck_str:
+            wav.tags.add(TRCK(encoding=3, text=[trck_str]))
+
+        disc_raw = _cleaned_strs(fl.get("discnumber"))
+        d_num = _parse_int_part(disc_raw[0], 0) if disc_raw else 0
+        d_tot = _parse_int_part(disc_raw[0], 1) if disc_raw else 0
+        if d_tot == 0:
+            for k in ("disctotal", "totaldiscs"):
+                vals = _cleaned_strs(fl.get(k))
+                if vals:
+                    d_tot = _parse_int_part(vals[0], 0)
+                    if d_tot > 0:
+                        break
+        disc_str = _format_pair(d_num, d_tot)
+        if disc_str:
+            wav.tags.add(TPOS(encoding=3, text=[disc_str]))
+
+        cpil_vals = _cleaned_strs(fl.get("compilation"))
+        if cpil_vals:
+            raw_cpil = cpil_vals[0].lower()
+            if raw_cpil in {"1", "true", "yes"}:
+                wav.tags.add(TCMP(encoding=3, text=["1"]))
+            elif raw_cpil in {"0", "false", "no"}:
+                wav.tags.add(TCMP(encoding=3, text=["0"]))
+
+        for key in ("bpm", "tempo"):
+            vals = _cleaned_strs(fl.get(key))
+            if vals:
+                wav.tags.add(TBPM(encoding=3, text=[vals[0]]))
+                break
+
+        for pic in fl.pictures:
+            wav.tags.add(
+                APIC(
+                    encoding=3,
+                    mime=pic.mime,
+                    type=pic.type,
+                    desc=pic.desc or "",
+                    data=pic.data,
+                )
+            )
+
+        wav.save()
+        return
+
+    if ext == ".m4a":
+        mp4 = MP4(src_path)
+        tags = mp4.tags or {}
+        mp4_text_map = (
+            ("\xa9nam", TIT2),
+            ("\xa9ART", TPE1),
+            ("aART", TPE2),
+            ("\xa9alb", TALB),
+            ("\xa9wrt", TCOM),
+            ("\xa9gen", TCON),
+            ("\xa9day", TDRC),
+            ("cprt", TCOP),
+            ("\xa9grp", TIT1),
+        )
+        for key, frame_cls in mp4_text_map:
+            vals = _cleaned_strs(tags.get(key))
+            if vals:
+                wav.tags.add(frame_cls(encoding=3, text=vals))
+
+        cmt_vals = _cleaned_strs(tags.get("\xa9cmt"))
+        if cmt_vals:
+            wav.tags.add(COMM(encoding=3, lang="eng", desc="", text=[cmt_vals[0]]))
+
+        lyr_vals = _cleaned_strs(tags.get("\xa9lyr"))
+        if lyr_vals:
+            wav.tags.add(USLT(encoding=3, lang="eng", desc="", text=lyr_vals[0]))
+
+        trkn = tags.get("trkn")
+        if trkn and isinstance(trkn[0], tuple):
+            trck_str = _format_pair(trkn[0][0], trkn[0][1])
+            if trck_str:
+                wav.tags.add(TRCK(encoding=3, text=[trck_str]))
+
+        disk = tags.get("disk")
+        if disk and isinstance(disk[0], tuple):
+            disc_str = _format_pair(disk[0][0], disk[0][1])
+            if disc_str:
+                wav.tags.add(TPOS(encoding=3, text=[disc_str]))
+
+        cpil = tags.get("cpil")
+        if cpil is not None:
+            is_cpil = bool(cpil[0]) if isinstance(cpil, (list, tuple)) and cpil else bool(cpil)
+            wav.tags.add(TCMP(encoding=3, text=["1" if is_cpil else "0"]))
+
+        tmpo = tags.get("tmpo")
+        if tmpo:
+            wav.tags.add(TBPM(encoding=3, text=[str(tmpo[0])]))
+
+        covr = tags.get("covr")
+        if covr:
+            for idx, pic in enumerate(covr):
+                mime = "image/png" if getattr(pic, "imageformat", None) == MP4Cover.FORMAT_PNG else "image/jpeg"
+                wav.tags.add(
+                    APIC(
+                        encoding=3,
+                        mime=mime,
+                        type=3 if idx == 0 else 0,
+                        desc="",
+                        data=bytes(pic),
+                    )
+                )
+
+        wav.save()
 
 
 def check_afclip(path: Path) -> tuple[bool, str]:
@@ -168,17 +405,6 @@ def _parse_astats_db(text: str, label: str) -> float:
     return float("-inf") if val == "-inf" else float(val)
 
 
-def is_16bit_stream(audio_stream: dict) -> bool:
-    codec = audio_stream.get("codec_name", "")
-    sample_fmt = audio_stream.get("sample_fmt", "")
-    bits_raw = str(audio_stream.get("bits_per_raw_sample", "") or "")
-    return (
-        sample_fmt in ("s16", "s16p")
-        or bits_raw == "16"
-        or codec in ("pcm_s16le", "pcm_s16be")
-    )
-
-
 def verify_null_test(
     src: Path,
     dst: Path,
@@ -186,15 +412,18 @@ def verify_null_test(
     src_audio: dict,
 ) -> tuple[bool, str]:
     """
-    Verify output matches source in codec, sample rate, channel count, sample count,
-    and cancels down to quantization noise in a gain-compensated null test.
+    Verify 32-bit float WAV output matches source in sample rate, channel count,
+    sample count, and cancels down to float32 precision in a gain-compensated null test.
     """
     dst_probe = probe_file(dst)
     dst_audio = get_audio_stream(dst_probe)
     if not dst_audio:
         return False, "output has no audio stream"
 
-    for field in ("codec_name", "sample_rate", "channels"):
+    if dst_audio.get("codec_name") != OUTPUT_CODEC:
+        return False, f"unexpected output codec: {dst_audio.get('codec_name')} (expected {OUTPUT_CODEC})"
+
+    for field in ("sample_rate", "channels"):
         if str(src_audio.get(field)) != str(dst_audio.get(field)):
             return False, f"stream mismatch on {field}: src={src_audio.get(field)} vs dst={dst_audio.get(field)}"
 
@@ -232,12 +461,8 @@ def verify_null_test(
     rms_db = _parse_astats_db(proc.stderr, "RMS level dB")
 
     atten = abs(applied_gain_db)
-    if is_16bit_stream(src_audio):
-        max_peak_db = min(-80.0 + atten, -55.0)
-        max_rms_db = min(-85.0 + atten, -60.0)
-    else:
-        max_peak_db = min(-115.0 + atten, -85.0)
-        max_rms_db = min(-120.0 + atten, -90.0)
+    max_peak_db = min(-115.0 + atten, -85.0)
+    max_rms_db = min(-120.0 + atten, -90.0)
 
     summary = f"null peak={peak_db:.2f} dBFS (limit {max_peak_db:.1f}), rms={rms_db:.2f} dBFS (limit {max_rms_db:.1f})"
     if peak_db > max_peak_db or rms_db > max_rms_db:
@@ -284,6 +509,11 @@ def process_file(path: Path, target_dbtp: float, dry_run: bool) -> None:
         print(f"[SKIP] {path} (m4a codec is '{codec}', not alac)")
         return
 
+    dest_wav = path.with_suffix(".wav")
+    if dest_wav != path and dest_wav.exists():
+        print(f"[SKIP] {path} (destination already exists: {dest_wav.name})")
+        return
+
     true_peak = measure_true_peak(path)
     gain_db = target_dbtp - true_peak
 
@@ -292,18 +522,23 @@ def process_file(path: Path, target_dbtp: float, dry_run: bool) -> None:
         return
 
     applied_gain_db = round(gain_db, 4)
-    print(f"[PROC] {path} (codec={codec}, True Peak={true_peak:+.2f} dBTP -> applying {applied_gain_db:+.4f} dB)")
+    print(
+        f"[PROC] {path} -> {dest_wav.name} "
+        f"(codec={codec} -> {OUTPUT_CODEC}, True Peak={true_peak:+.2f} dBTP -> applying {applied_gain_db:+.4f} dB)"
+    )
 
     if dry_run:
         return
 
-    tmp_out = path.with_name(f"{path.stem}{TMP_MARKER}{path.suffix}")
-    cmd = build_ffmpeg_cmd(path, tmp_out, applied_gain_db, probe, audio_stream)
+    tmp_out = path.with_name(f"{path.stem}{TMP_MARKER}.wav")
+    cmd = build_ffmpeg_cmd(path, tmp_out, applied_gain_db)
 
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError(f"ffmpeg failed ({proc.returncode}): {proc.stderr.strip()}")
+
+        copy_tags_to_wav(path, tmp_out, probe)
 
         passed, clip_out = check_afclip(tmp_out)
         if not passed:
@@ -314,8 +549,8 @@ def process_file(path: Path, target_dbtp: float, dry_run: bool) -> None:
             raise RuntimeError(f"null-test verification failed on {tmp_out}: {null_info}")
 
         trash_file(path)
-        shutil.move(str(tmp_out), str(path))
-        print(f"[DONE] {path} (afclip clean; {null_info}; original moved to Trash)")
+        shutil.move(str(tmp_out), str(dest_wav))
+        print(f"[DONE] {dest_wav} (afclip clean; {null_info}; original moved to Trash)")
 
     except Exception as exc:
         print(f"[FAIL] {path}: {exc}", file=sys.stderr)
@@ -330,7 +565,10 @@ def process_file(path: Path, target_dbtp: float, dry_run: bool) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Attenuate WAV, AIFF/AIF, FLAC, and ALAC (.m4a) files to a target True Peak (default -1.0 dBTP) and verify with afclip."
+        description=(
+            "Attenuate WAV, AIFF/AIF, FLAC, and ALAC (.m4a) files to a target True Peak "
+            "(default -1.0 dBTP), outputting 32-bit float WAV with tags preserved."
+        )
     )
     parser.add_argument(
         "paths",
