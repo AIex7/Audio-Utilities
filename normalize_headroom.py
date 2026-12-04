@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Normalize WAV, FLAC, and ALAC (.m4a) files to a target True Peak ceiling (default -1.0 dBTP)
+Normalize WAV, AIFF/AIF, FLAC, and ALAC (.m4a) files to a target True Peak ceiling (default -1.0 dBTP)
 using ffmpeg's ebur128 filter, preserving format, bit depth, tags, and cover art.
 Verifies each output with macOS afclip before trashing the original and replacing it.
 """
@@ -16,7 +16,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-SUPPORTED_EXTS = {".wav", ".flac", ".m4a"}
+SUPPORTED_EXTS = {".wav", ".aiff", ".aif", ".flac", ".m4a"}
 TMP_MARKER = ".headroom_tmp"
 
 
@@ -109,6 +109,13 @@ def build_ffmpeg_cmd(src: Path, dst: Path, gain_db: float, probe: dict, audio_st
         cmd += ["-map", "0:a:0", "-map_metadata", "0"]
         cmd += ["-af", vol_filter]
         cmd += ["-c:a", codec or "pcm_s24le"]
+    elif ext in (".aiff", ".aif"):
+        cmd += ["-map", "0", "-map_metadata", "0"]
+        cmd += ["-af", vol_filter]
+        cmd += ["-c:a", codec or "pcm_s24be"]
+        if has_pic:
+            cmd += ["-c:v", "copy"]
+        cmd += ["-write_id3v2", "1"]
     elif ext == ".flac":
         cmd += ["-map", "0", "-map_metadata", "0"]
         cmd += ["-af", vol_filter]
@@ -323,7 +330,7 @@ def process_file(path: Path, target_dbtp: float, dry_run: bool) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Attenuate WAV, FLAC, and ALAC (.m4a) files to a target True Peak (default -1.0 dBTP) and verify with afclip."
+        description="Attenuate WAV, AIFF/AIF, FLAC, and ALAC (.m4a) files to a target True Peak (default -1.0 dBTP) and verify with afclip."
     )
     parser.add_argument(
         "paths",
@@ -356,7 +363,7 @@ def main() -> None:
 
     files = discover_files(args.paths, recursive=not args.no_recursive)
     if not files:
-        print("No matching .wav, .flac, or .m4a files found.")
+        print("No matching .wav, .aiff, .aif, .flac, or .m4a files found.")
         return
 
     for f in files:
