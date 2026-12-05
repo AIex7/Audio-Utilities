@@ -176,8 +176,10 @@ def measure_true_peak(path: Path) -> float:
         [
             "ffmpeg",
             "-nostats",
+            "-vn",
             "-i", str(path),
-            "-filter_complex", "ebur128=peak=true",
+            "-map", "0:a:0",
+            "-af", "ebur128=peak=true",
             "-f", "null",
             "-",
         ],
@@ -262,7 +264,9 @@ def verify_null_test(
         [
             "ffmpeg",
             "-nostats",
+            "-vn",
             "-i", str(src),
+            "-vn",
             "-i", str(caf_path),
             "-filter_complex", filter_graph,
             "-f", "null",

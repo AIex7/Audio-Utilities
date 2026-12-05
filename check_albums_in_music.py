@@ -167,7 +167,7 @@ def main() -> int:
     music_dir = resolve_music_dir()
     music_entries = index_music_directory(music_dir)
 
-    seen_albums: set[tuple[str, tuple[str, ...]]] = set()
+    seen_albums: set[tuple[Path, str, tuple[str, ...]]] = set()
 
     for current_dir, dirs, files in os.walk(scan_dir):
         dirs[:] = sorted(d for d in dirs if not d.startswith("."))
@@ -183,6 +183,7 @@ def main() -> int:
                 continue
 
             album_key = (
+                file_path.parent,
                 normalize_text(album),
                 tuple(sorted(normalize_text(author) for author in authors)),
             )
