@@ -6,12 +6,13 @@
 # ]
 # ///
 """
-Recursively scan .m4a files:
-- If `----:com.apple.iTunes:iTunHASH` is missing, compute the 20-byte SHA-1 hash
-  of the compressed audio packets via `ffmpeg -c:a copy -hash sha160 -f hash -`
-  and write it to `iTunHASH` (AtomDataType.UTF8, matching Apple's afhash format).
-- If `iTunHASH` is already present, recompute the packet SHA-1 and verify whether
-  it matches the stored hash.
+Recursively scan .m4a and .mp3 files:
+- Computes the 20-byte SHA-1 hash of the compressed audio packets via
+  `ffmpeg -c:a copy -hash sha160 -f hash -`.
+- For .m4a: reads/writes `----:com.apple.iTunes:iTunHASH` (20 raw bytes,
+  AtomDataType.UTF8, matching Apple's afhash format).
+- For .mp3: reads/writes ID3 `TXXX:iTunHASH` (40-char lowercase hex SHA-1).
+- If the hash tag is missing, writes it; if already present, verifies it.
 - Prints equal count in green and mismatched count + paths in red at the end.
 """
 
@@ -25,17 +26,21 @@ import subprocess
 import sys
 from pathlib import Path
 
+from mutagen.id3 import ID3, ID3NoHeaderError, TXXX
 from mutagen.mp4 import AtomDataType, MP4, MP4FreeForm
 
+AUDIO_EXTENSIONS = {".m4a", ".mp3"}
 ITUN_HASH_KEY = "----:com.apple.iTunes:iTunHASH"
+MP3_HASH_DESC = "iTunHASH"
+MP3_HASH_FRAME_KEY = f"TXXX:{MP3_HASH_DESC}"
 ANSI_GREEN = "\033[32m"
 ANSI_RED = "\033[31m"
 ANSI_RESET = "\033[0m"
 
 
-def find_m4a_files(root: Path) -> list[Path]:
-    """Recursively find .m4a files under root, skipping hidden files/folders."""
-    m4a_files: list[Path] = []
+def find_audio_files(root: Path) -> list[Path]:
+    """Recursively find .m4a and .mp3 files under root, skipping hidden files/folders."""
+    audio_files: list[Path] = []
     for current_dir, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if not d.startswith("."))
         dir_path = Path(current_dir)
@@ -43,9 +48,9 @@ def find_m4a_files(root: Path) -> list[Path]:
             if filename.startswith("."):
                 continue
             file_path = dir_path / filename
-            if file_path.suffix.lower() == ".m4a":
-                m4a_files.append(file_path)
-    return m4a_files
+            if file_path.suffix.lower() in AUDIO_EXTENSIONS:
+                audio_files.append(file_path)
+    return audio_files
 
 
 def compute_packet_sha1(ffmpeg: str, audio_path: Path) -> bytes:
@@ -79,30 +84,54 @@ def compute_packet_sha1(ffmpeg: str, audio_path: Path) -> bytes:
 
 def process_file(ffmpeg: str, audio_path: Path, dry_run: bool) -> tuple[str, Path, str | None]:
     """
-    Inspect or write iTunHASH on audio_path.
+    Inspect or write iTunHASH on an .m4a or .mp3 file.
     Returns (status, path, error_detail) where status is one of:
     'written', 'equal', 'mismatch', 'error'.
     """
+    ext = audio_path.suffix.lower()
     try:
-        mp4 = MP4(audio_path)
-        existing = mp4.tags.get(ITUN_HASH_KEY) if mp4.tags else None
         current_hash = compute_packet_sha1(ffmpeg, audio_path)
 
-        if not existing:
-            if not dry_run:
-                if mp4.tags is None:
-                    mp4.add_tags()
-                assert mp4.tags is not None
-                mp4.tags[ITUN_HASH_KEY] = [
-                    MP4FreeForm(current_hash, dataformat=AtomDataType.UTF8)
-                ]
-                mp4.save()
-            return "written", audio_path, None
+        if ext == ".m4a":
+            mp4 = MP4(audio_path)
+            existing = mp4.tags.get(ITUN_HASH_KEY) if mp4.tags else None
+            if not existing:
+                if not dry_run:
+                    if mp4.tags is None:
+                        mp4.add_tags()
+                    assert mp4.tags is not None
+                    mp4.tags[ITUN_HASH_KEY] = [
+                        MP4FreeForm(current_hash, dataformat=AtomDataType.UTF8)
+                    ]
+                    mp4.save()
+                return "written", audio_path, None
 
-        stored_hash = bytes(existing[0])
-        if current_hash == stored_hash:
-            return "equal", audio_path, None
-        return "mismatch", audio_path, None
+            stored_hash = bytes(existing[0])
+            return ("equal" if current_hash == stored_hash else "mismatch"), audio_path, None
+
+        if ext == ".mp3":
+            try:
+                tags = ID3(audio_path)
+            except ID3NoHeaderError:
+                tags = ID3()
+
+            existing_frame = tags.get(MP3_HASH_FRAME_KEY)
+            stored_hex = (
+                str(existing_frame.text[0]).strip().lower()
+                if existing_frame is not None and getattr(existing_frame, "text", None)
+                else ""
+            )
+            current_hex = current_hash.hex()
+
+            if not stored_hex:
+                if not dry_run:
+                    tags.add(TXXX(encoding=3, desc=MP3_HASH_DESC, text=[current_hex]))
+                    tags.save(audio_path)
+                return "written", audio_path, None
+
+            return ("equal" if current_hex == stored_hex else "mismatch"), audio_path, None
+
+        return "error", audio_path, f"Unsupported extension: {ext}"
     except Exception as exc:
         return "error", audio_path, str(exc)
 
@@ -115,8 +144,8 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(
         description=(
-            "Recursively write missing iTunHASH (20-byte packet SHA-1 via ffmpeg) to .m4a files, "
-            "and verify existing iTunHASH tags."
+            "Recursively write missing iTunHASH packet SHA-1 tags (.m4a: iTunHASH, "
+            ".mp3: TXXX:iTunHASH) via ffmpeg, and verify existing hash tags."
         )
     )
     parser.add_argument(
@@ -137,13 +166,13 @@ def main() -> int:
         print(f"Error: Directory does not exist: {root}", file=sys.stderr)
         return 1
 
-    m4a_files = find_m4a_files(root)
-    if not m4a_files:
-        print("No .m4a files found.")
+    audio_files = find_audio_files(root)
+    if not audio_files:
+        print("No .m4a or .mp3 files found.")
         return 0
 
     with ThreadPoolExecutor() as pool:
-        results = list(pool.map(lambda p: process_file(ffmpeg, p, args.dry_run), m4a_files))
+        results = list(pool.map(lambda p: process_file(ffmpeg, p, args.dry_run), audio_files))
 
     written = 0
     equal = 0

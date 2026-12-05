@@ -2,19 +2,38 @@
 set -euo pipefail
 
 VBRQ=109
-for arg in "$@"; do
-  case "$arg" in
+MUSIC_DIR="${MUSIC_DIR:-}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
     --high)
       VBRQ=127
+      shift
+      ;;
+    --music-dir|-m)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a path argument." >&2
+        exit 1
+      fi
+      MUSIC_DIR="$2"
+      shift 2
+      ;;
+    --music-dir=*)
+      MUSIC_DIR="${1#*=}"
+      shift
       ;;
     *)
-      echo "Usage: $(basename "$0") [--high]" >&2
+      echo "Usage: $(basename "$0") [--high] [--music-dir <path>]" >&2
       exit 1
       ;;
   esac
 done
 
-echo "Preprocessing audio (AAC True VBR: vbrq=$VBRQ)"
+if [[ -n "$MUSIC_DIR" ]]; then
+  export MUSIC_DIR
+fi
+
+echo "Preprocessing audio (AAC True VBR: vbrq=$VBRQ, MUSIC_DIR=${MUSIC_DIR:-~/Music})"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -33,7 +52,7 @@ uv run "$SCRIPT_DIR/embed_and_trash_cover.py"
 uv run "$SCRIPT_DIR/verify_m4a_hashes.py"
 
 
-# uv run "$SCRIPT_DIR/check_albums_in_music.py"
+uv run "$SCRIPT_DIR/check_albums_in_music.py"
 uv run "$SCRIPT_DIR/check_consistent_tags.py"
 uv run "$SCRIPT_DIR/check_short_audio.py"
 uv run "$SCRIPT_DIR/check_indices.py"

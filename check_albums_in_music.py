@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Recursively read kMDItemAlbum via mdls for .m4a/.mp3 files, check ~/Music, and tag missing albums' parent directories blue in Finder."""
+"""Recursively read album/artist tags via ffprobe for .m4a/.mp3 files, check ~/Music, and tag found albums' parent directories blue in Finder."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import plistlib
+import shutil
 import subprocess
 import sys
 import unicodedata
@@ -22,30 +24,40 @@ def normalize_text(text: str) -> str:
     return unicodedata.normalize("NFC", text).casefold()
 
 
-def get_mdls_album_and_authors(audio_path: Path) -> tuple[str | None, list[str]]:
-    """Read kMDItemAlbum and kMDItemAuthors for an audio file using mdls -plist."""
+def get_ffprobe_album_and_authors(ffprobe: str, audio_path: Path) -> tuple[str | None, list[str]]:
+    """Read album and artist/album_artist tags for an audio file using ffprobe."""
     result = subprocess.run(
-        ["mdls", "-plist", "-", str(audio_path)],
+        [
+            ffprobe,
+            "-v", "quiet",
+            "-show_entries", "format_tags",
+            "-of", "json",
+            str(audio_path),
+        ],
         capture_output=True,
+        text=True,
         check=False,
     )
-    if result.returncode != 0 or not result.stdout:
+    if result.returncode != 0 or not result.stdout.strip():
         return None, []
 
     try:
-        metadata = plistlib.loads(result.stdout)
+        raw_tags = json.loads(result.stdout).get("format", {}).get("tags", {})
     except Exception:
         return None, []
 
-    raw_album = metadata.get("kMDItemAlbum")
-    album = raw_album.strip() if isinstance(raw_album, str) and raw_album.strip() else None
+    tags = {
+        str(k).lower(): str(v).strip()
+        for k, v in raw_tags.items()
+        if isinstance(v, (str, int, float)) and str(v).strip()
+    }
+    album = tags.get("album")
 
-    raw_authors = metadata.get("kMDItemAuthors")
     authors: list[str] = []
-    if isinstance(raw_authors, list):
-        authors = [a.strip() for a in raw_authors if isinstance(a, str) and a.strip()]
-    elif isinstance(raw_authors, str) and raw_authors.strip():
-        authors = [raw_authors.strip()]
+    for key in ("album_artist", "albumartist", "artist"):
+        val = tags.get(key)
+        if val and val not in authors:
+            authors.append(val)
 
     return album, authors
 
@@ -128,10 +140,15 @@ def resolve_music_dir() -> Path:
 
 
 def main() -> int:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        print("Error: Missing required tool 'ffprobe' in PATH.", file=sys.stderr)
+        return 1
+
     parser = argparse.ArgumentParser(
         description=(
-            "Check if albums (via mdls kMDItemAlbum) from .m4a/.mp3 files already exist "
-            f"in ${MUSIC_DIR_ENV} (default: ~/Music)."
+            "Check if albums (via ffprobe) from .m4a/.mp3 files already exist "
+            f"in ${MUSIC_DIR_ENV} (default: ~/Music), tagging found folders Blue in Finder."
         )
     )
     parser.add_argument(
@@ -162,7 +179,7 @@ def main() -> int:
             if file_path.suffix.lower() not in AUDIO_EXTENSIONS:
                 continue
 
-            album, authors = get_mdls_album_and_authors(file_path)
+            album, authors = get_ffprobe_album_and_authors(ffprobe, file_path)
             if not album:
                 continue
 
@@ -175,7 +192,7 @@ def main() -> int:
             seen_albums.add(album_key)
 
             match_rel_path = find_album_in_music(album, authors, music_entries)
-            if match_rel_path is None and file_path.parent.resolve() != cwd:
+            if match_rel_path is not None and file_path.parent.resolve() != cwd:
                 tag_directory_blue(file_path.parent)
 
     return 0
