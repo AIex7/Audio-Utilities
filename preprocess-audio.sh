@@ -61,3 +61,5 @@ uv run "$SCRIPT_DIR/check_missing_metadata.py"
 uv run "$SCRIPT_DIR/find_duplicate_singles.py"
 
 uv run "$SCRIPT_DIR/random_spek_preview.py"
+
+python3 "$SCRIPT_DIR/tag_dir_green.py"
