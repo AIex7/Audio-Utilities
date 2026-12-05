@@ -160,7 +160,6 @@ def main() -> int:
     args = parser.parse_args()
 
     scan_dir = Path(args.directory).resolve()
-    cwd = Path.cwd().resolve()
     if not scan_dir.exists():
         print(f"Error: Directory does not exist: {scan_dir}", file=sys.stderr)
         return 1
@@ -192,7 +191,7 @@ def main() -> int:
             seen_albums.add(album_key)
 
             match_rel_path = find_album_in_music(album, authors, music_entries)
-            if match_rel_path is not None and file_path.parent.resolve() != cwd:
+            if match_rel_path is not None:
                 tag_directory_blue(file_path.parent)
 
     return 0
