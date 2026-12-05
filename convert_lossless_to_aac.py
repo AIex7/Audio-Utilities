@@ -14,6 +14,9 @@ Unified lossless-to-AAC converter with album-level True Peak headroom normalizat
   CAF (`pcm_f32le`, no 4 GiB size limit), verifies with `afclip -x` and a gain-compensated
   null test, and feeds the CAF straight to `afconvert` for single-pass AAC True VBR.
 - When no attenuation is needed, feeds the original lossless file straight to `afconvert`.
+- Verifies every final AAC `.m4a` with `afclip -x`; if any track in the folder clips after
+  AAC encoding, re-encodes the folder from the original lossless files with additional
+  uniform headroom until all tracks pass `afclip -x`.
 - Copies all tags and embedded cover art directly from the original source file to the
   final .m4a via mutagen (joining multi-artist tags using Apple Music's convention:
   'A & B', 'A, B & C'), preserving iTunNORM, iTunSMPB, stik, and ©too.
@@ -40,6 +43,11 @@ from mutagen.wave import WAVE
 
 SUPPORTED_EXTS = {".flac", ".wav", ".aiff", ".aif", ".m4a"}
 CAF_CODEC = "pcm_f32le"
+MAX_AAC_CLIP_RETRIES = 3
+AAC_CLIP_MARGIN_DB = 0.25
+_AFCLIP_ROW_RE = re.compile(
+    r"^\s*\d+\.\d+\s+\d+\.\d+\s+\d+\s+[+-]?\d+\.\d+\s+([+-]?\d+\.\d+)\s*$"
+)
 PROTECTED_MP4_KEYS = {
     "----:com.apple.iTunes:iTunNORM",
     "----:com.apple.iTunes:iTunSMPB",
@@ -183,15 +191,34 @@ def measure_true_peak(path: Path) -> float:
     return float(match.group(1))
 
 
-def check_afclip(path: Path) -> tuple[bool, str]:
+def check_afclip(path: Path) -> tuple[bool, str, float | None]:
+    """Run `afclip -x` and return (passed, summary, max_clip_db)."""
     proc = subprocess.run(["afclip", "-x", str(path)], capture_output=True, text=True)
     combined = (proc.stdout or "") + (proc.stderr or "")
-    passed = (
-        proc.returncode == 0
-        and "-- no samples clipped --" in combined
-        and "CLIPPED SAMPLES:" not in combined
-    )
-    return passed, combined.strip()
+    if proc.returncode != 0:
+        raise RuntimeError(f"afclip exited with {proc.returncode} on {path}: {combined.strip()}")
+
+    if "-- no samples clipped --" in combined and "CLIPPED SAMPLES:" not in combined:
+        return True, "clean", None
+
+    max_db: float | None = None
+    total_line = ""
+    for line in combined.splitlines():
+        m = _AFCLIP_ROW_RE.match(line)
+        if m:
+            db = float(m.group(1))
+            if max_db is None or db > max_db:
+                max_db = db
+        elif "total clipped samples" in line:
+            total_line = " ".join(line.split())
+
+    parts: list[str] = []
+    if max_db is not None:
+        parts.append(f"max +{max_db:.2f} dB")
+    if total_line:
+        parts.append(total_line)
+    summary = "; ".join(parts) if parts else combined.strip()[:200]
+    return False, summary, max_db
 
 
 def _parse_astats_db(text: str, label: str) -> float:
@@ -558,77 +585,130 @@ def process_folder(
     ]
     encoded_by = " ".join(base_afconvert)
 
+    if dry_run:
+        for path, _probe, _audio_stream, true_peak in eligible:
+            dest_m4a = path.with_suffix(".m4a")
+            gain_note = f"gain={applied_gain_db:+.4f} dB" if applied_gain_db < 0.0 else "no attenuation"
+            print(f"  [PROC] {path.name} -> {dest_m4a.name} (peak={true_peak:+.2f} dBTP, {gain_note})")
+        return len(eligible), skipped
+
     converted = 0
-    for path, probe, audio_stream, true_peak in eligible:
-        dest_m4a = path.with_suffix(".m4a")
-        gain_note = f"gain={applied_gain_db:+.4f} dB" if applied_gain_db < 0.0 else "no attenuation"
-        print(f"  [PROC] {path.name} -> {dest_m4a.name} (peak={true_peak:+.2f} dBTP, {gain_note})")
+    with tempfile.TemporaryDirectory(dir=dir_path, prefix=".aac_tmp_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
 
-        if dry_run:
-            converted += 1
-            continue
+        try:
+            for attempt in range(MAX_AAC_CLIP_RETRIES + 1):
+                attempt_dir = tmp_root / f"attempt_{attempt}"
+                attempt_dir.mkdir()
 
-        with tempfile.TemporaryDirectory(dir=path.parent, prefix=".aac_tmp_") as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            tmp_m4a = tmp_path / dest_m4a.name
-            encode_input = path
-            verify_note = "direct"
+                staged: list[tuple[Path, dict, Path, Path, str]] = []
+                clipped_tracks: list[tuple[Path, float | None, str]] = []
 
-            try:
-                if applied_gain_db < 0.0:
-                    tmp_caf = tmp_path / f"{path.stem}.caf"
-                    vol_filter = f"volume={applied_gain_db:.4f}dB:precision=double"
-                    ff_res = subprocess.run(
-                        [
-                            "ffmpeg",
-                            "-y", "-v", "error",
-                            "-i", str(path),
-                            "-map", "0:a:0",
-                            "-af", vol_filter,
-                            "-c:a", CAF_CODEC,
-                            str(tmp_caf),
-                        ],
+                for path, probe, audio_stream, true_peak in eligible:
+                    dest_m4a = path.with_suffix(".m4a")
+                    tmp_m4a = attempt_dir / dest_m4a.name
+                    gain_note = (
+                        f"gain={applied_gain_db:+.4f} dB"
+                        if applied_gain_db < 0.0
+                        else "no attenuation"
+                    )
+                    retry_tag = f", retry {attempt}" if attempt > 0 else ""
+                    print(
+                        f"  [PROC] {path.name} -> {dest_m4a.name} "
+                        f"(peak={true_peak:+.2f} dBTP, {gain_note}{retry_tag})"
+                    )
+
+                    encode_input = path
+                    tmp_caf: Path | None = None
+                    verify_note = "direct"
+
+                    if applied_gain_db < 0.0:
+                        tmp_caf = attempt_dir / f"{path.stem}.caf"
+                        vol_filter = f"volume={applied_gain_db:.4f}dB:precision=double"
+                        ff_res = subprocess.run(
+                            [
+                                "ffmpeg",
+                                "-y", "-v", "error",
+                                "-i", str(path),
+                                "-map", "0:a:0",
+                                "-af", vol_filter,
+                                "-c:a", CAF_CODEC,
+                                str(tmp_caf),
+                            ],
+                            capture_output=True,
+                            text=True,
+                        )
+                        if ff_res.returncode != 0 or not tmp_caf.exists():
+                            raise RuntimeError(f"ffmpeg CAF failed on {path}: {ff_res.stderr.strip()}")
+
+                        caf_passed, caf_clip_out, _ = check_afclip(tmp_caf)
+                        if not caf_passed:
+                            raise RuntimeError(f"afclip failed on CAF for {path}: {caf_clip_out}")
+
+                        null_ok, null_info = verify_null_test(path, tmp_caf, applied_gain_db, audio_stream)
+                        if not null_ok:
+                            raise RuntimeError(f"null-test failed on {path}: {null_info}")
+
+                        encode_input = tmp_caf
+                        verify_note = f"CAF afclip clean; {null_info}"
+
+                    af_res = subprocess.run(
+                        [*base_afconvert, str(encode_input), str(tmp_m4a)],
                         capture_output=True,
                         text=True,
                     )
-                    if ff_res.returncode != 0 or not tmp_caf.exists():
-                        raise RuntimeError(f"ffmpeg CAF failed: {ff_res.stderr.strip()}")
+                    if tmp_caf is not None:
+                        tmp_caf.unlink(missing_ok=True)
 
-                    passed, clip_out = check_afclip(tmp_caf)
-                    if not passed:
-                        raise RuntimeError(f"afclip failed on CAF:\n{clip_out}")
+                    if af_res.returncode != 0 or not tmp_m4a.exists() or tmp_m4a.stat().st_size == 0:
+                        err = af_res.stderr.strip() or f"afconvert exited with {af_res.returncode}"
+                        raise RuntimeError(f"afconvert failed on {path}: {err}")
 
-                    null_ok, null_info = verify_null_test(path, tmp_caf, applied_gain_db, audio_stream)
-                    if not null_ok:
-                        raise RuntimeError(f"null-test failed: {null_info}")
+                    aac_passed, aac_clip_summary, aac_max_clip_db = check_afclip(tmp_m4a)
+                    if not aac_passed:
+                        print(f"  [CLIP] {dest_m4a.name} clipped after AAC encode ({aac_clip_summary})")
+                        clipped_tracks.append((path, aac_max_clip_db, aac_clip_summary))
+                    else:
+                        staged.append(
+                            (path, probe, dest_m4a, tmp_m4a, f"{verify_note}; AAC afclip clean")
+                        )
 
-                    encode_input = tmp_caf
-                    verify_note = f"afclip clean; {null_info}"
+                if not clipped_tracks:
+                    for path, probe, dest_m4a, tmp_m4a, verify_note in staged:
+                        copy_source_tags_to_m4a(path, tmp_m4a, probe, encoded_by=encoded_by)
+                        if dest_m4a == path:
+                            os.replace(tmp_m4a, dest_m4a)
+                            print(f"  [DONE] {dest_m4a.name} ({verify_note}; replaced ALAC in-place)")
+                        else:
+                            tmp_m4a.replace(dest_m4a)
+                            trash_file(path)
+                            print(f"  [DONE] {dest_m4a.name} ({verify_note}; trashed {path.name})")
+                        converted += 1
+                    break
 
-                af_res = subprocess.run(
-                    [*base_afconvert, str(encode_input), str(tmp_m4a)],
-                    capture_output=True,
-                    text=True,
+                shutil.rmtree(attempt_dir, ignore_errors=True)
+                if attempt == MAX_AAC_CLIP_RETRIES:
+                    details = "; ".join(f"{p.name} ({s})" for p, _, s in clipped_tracks)
+                    raise RuntimeError(
+                        f"AAC output still clipped after {MAX_AAC_CLIP_RETRIES} retries "
+                        f"(final gain={applied_gain_db:+.4f} dB): {details}"
+                    )
+
+                worst_clip_db = max(
+                    (db for _, db, _ in clipped_tracks if db is not None),
+                    default=0.0,
                 )
-                if af_res.returncode != 0 or not tmp_m4a.exists() or tmp_m4a.stat().st_size == 0:
-                    err = af_res.stderr.strip() or f"afconvert exited with {af_res.returncode}"
-                    raise RuntimeError(f"afconvert failed: {err}")
+                extra_cut = round(max(worst_clip_db + AAC_CLIP_MARGIN_DB, AAC_CLIP_MARGIN_DB), 4)
+                applied_gain_db = round(applied_gain_db - extra_cut, 4)
+                print(
+                    f"[RETRY] {dir_path} ({len(clipped_tracks)} file(s) clipped after AAC, "
+                    f"max +{worst_clip_db:.2f} dB -> re-encoding folder from originals with "
+                    f"{applied_gain_db:+.4f} dB [retry {attempt + 1}/{MAX_AAC_CLIP_RETRIES}])"
+                )
 
-                copy_source_tags_to_m4a(path, tmp_m4a, probe, encoded_by=encoded_by)
-
-                if dest_m4a == path:
-                    os.replace(tmp_m4a, dest_m4a)
-                    print(f"  [DONE] {dest_m4a.name} ({verify_note}; replaced ALAC in-place)")
-                else:
-                    tmp_m4a.replace(dest_m4a)
-                    trash_file(path)
-                    print(f"  [DONE] {dest_m4a.name} ({verify_note}; trashed {path.name})")
-
-                converted += 1
-
-            except Exception as exc:
-                print(f"[FAIL] {path}: {exc}", file=sys.stderr)
-                sys.exit(1)
+        except Exception as exc:
+            print(f"[FAIL] {dir_path}: {exc}", file=sys.stderr)
+            sys.exit(1)
 
     return converted, skipped
 

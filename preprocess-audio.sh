@@ -30,6 +30,8 @@ uv run "$SCRIPT_DIR/convert_lossless_to_aac.py" --vbrq "$VBRQ"
 
 uv run "$SCRIPT_DIR/embed_and_trash_cover.py"
 
+uv run "$SCRIPT_DIR/verify_m4a_hashes.py"
+
 
 uv run "$SCRIPT_DIR/check_albums_in_music.py"
 uv run "$SCRIPT_DIR/check_consistent_tags.py"
