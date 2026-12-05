@@ -158,6 +158,8 @@ def probe_file(path: Path) -> dict:
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     )
     return json.loads(proc.stdout)
@@ -185,6 +187,8 @@ def measure_true_peak(path: Path) -> float:
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     )
     match = re.search(r"True peak:\s*\n\s*Peak:\s*([+-]?\d+(?:\.\d+)?)\s*dBFS", proc.stderr)
@@ -195,7 +199,13 @@ def measure_true_peak(path: Path) -> float:
 
 def check_afclip(path: Path) -> tuple[bool, str, float | None]:
     """Run `afclip -x` and return (passed, summary, max_clip_db)."""
-    proc = subprocess.run(["afclip", "-x", str(path)], capture_output=True, text=True)
+    proc = subprocess.run(
+        ["afclip", "-x", str(path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     combined = (proc.stdout or "") + (proc.stderr or "")
     if proc.returncode != 0:
         raise RuntimeError(f"afclip exited with {proc.returncode} on {path}: {combined.strip()}")
@@ -274,6 +284,8 @@ def verify_null_test(
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if proc.returncode != 0:
         return False, f"ffmpeg null-test failed ({proc.returncode}): {proc.stderr.strip()}"
@@ -641,6 +653,8 @@ def process_folder(
                             ],
                             capture_output=True,
                             text=True,
+        encoding="utf-8",
+        errors="replace",
                         )
                         if ff_res.returncode != 0 or not tmp_caf.exists():
                             raise RuntimeError(f"ffmpeg CAF failed on {path}: {ff_res.stderr.strip()}")
@@ -660,6 +674,8 @@ def process_folder(
                         [*base_afconvert, str(encode_input), str(tmp_m4a)],
                         capture_output=True,
                         text=True,
+        encoding="utf-8",
+        errors="replace",
                     )
                     if tmp_caf is not None:
                         tmp_caf.unlink(missing_ok=True)

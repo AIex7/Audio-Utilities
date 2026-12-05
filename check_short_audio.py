@@ -22,6 +22,8 @@ def get_estimated_duration(audio_path: Path) -> float | None:
         ["afinfo", str(audio_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if result.returncode != 0:

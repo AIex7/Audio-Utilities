@@ -81,6 +81,8 @@ def read_codec_and_bitrate(path: Path) -> tuple[str, int | None]:
             ["afinfo", str(path)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if res.returncode == 0:

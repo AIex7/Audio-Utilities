@@ -41,6 +41,8 @@ def get_audio_md5(ffmpeg: str, audio_file: Path) -> str:
         [ffmpeg, "-v", "error", "-i", str(audio_file), "-map", "0:a:0", "-f", "md5", "-"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if result.returncode != 0:
@@ -86,6 +88,8 @@ def convert_file(ffmpeg: str, source: Path, root: Path, dry_run: bool = False) -
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if encode_result.returncode != 0 or not temp_flac.exists() or temp_flac.stat().st_size == 0:

@@ -36,6 +36,8 @@ def get_ffprobe_album_and_authors(ffprobe: str, audio_path: Path) -> tuple[str |
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if result.returncode != 0 or not result.stdout.strip():
@@ -110,6 +112,8 @@ def tag_directory_blue(dir_path: Path) -> None:
         ["xattr", "-px", FINDER_TAGS_XATTR, str(dir_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if read_res.returncode == 0 and read_res.stdout.strip():
