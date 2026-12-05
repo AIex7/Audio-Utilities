@@ -29,7 +29,7 @@ MAX_DURATION_DIFF = 1.0
 MAX_FRAME_SHIFT = 8  # ~1 second of Chromaprint frames (~0.1238 s/frame)
 FINDER_TAGS_XATTR = "com.apple.metadata:_kMDItemUserTags"
 RED_FINDER_TAG = "Red\n6"
-YELLOW_FINDER_TAG = "Yellow\n5"
+ORANGE_FINDER_TAG = "Orange\n7"
 ANSI_ORANGE = "\033[38;5;208m"
 ANSI_RESET = "\033[0m"
 
@@ -280,14 +280,14 @@ def main() -> int:
                     min_pct = min(m[2] for m in matched_pairs) * 100.0
                     if args.dry_run:
                         print(
-                            f"{ANSI_ORANGE}[DRY RUN] Would tag Yellow: {rel_a} ({count_a} track(s)) "
+                            f"{ANSI_ORANGE}[DRY RUN] Would tag Orange: {rel_a} ({count_a} track(s)) "
                             f"== {rel_b} ({len(tracks_b)} track(s), min {min_pct:.2f}%){ANSI_RESET}"
                         )
                     else:
-                        tag_directory(dir_a, YELLOW_FINDER_TAG)
-                        tag_directory(dir_b, YELLOW_FINDER_TAG)
+                        tag_directory(dir_a, ORANGE_FINDER_TAG)
+                        tag_directory(dir_b, ORANGE_FINDER_TAG)
                         print(
-                            f"{ANSI_ORANGE}[TAGGED YELLOW] {rel_a} ({count_a} track(s)) "
+                            f"{ANSI_ORANGE}[TAGGED ORANGE] {rel_a} ({count_a} track(s)) "
                             f"== {rel_b} ({len(tracks_b)} track(s), min {min_pct:.2f}%){ANSI_RESET}"
                         )
                     equal_pairs += 1
@@ -317,7 +317,7 @@ def main() -> int:
     print("=" * 60)
     print(
         f"Done. Directories checked: {len(dir_tracks)} | Audio files: {len(all_paths)} | "
-        f"Matched & tagged Red: {matched_dirs} | Exact same-count pairs (Yellow): {equal_pairs}"
+        f"Matched & tagged Red: {matched_dirs} | Exact same-count pairs (Orange): {equal_pairs}"
     )
     return 0
 

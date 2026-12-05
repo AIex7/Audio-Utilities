@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Recursively read kMDItemAlbum via mdls for .m4a/.mp3 files, check ~/Music, and tag missing albums' parent directories green in Finder."""
+"""Recursively read kMDItemAlbum via mdls for .m4a/.mp3 files, check ~/Music, and tag missing albums' parent directories blue in Finder."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from pathlib import Path
 AUDIO_EXTENSIONS = {".m4a", ".mp3"}
 MUSIC_DIR_ENV = "MUSIC_DIR"
 FINDER_TAGS_XATTR = "com.apple.metadata:_kMDItemUserTags"
-GREEN_FINDER_TAG = "Green\n2"
+BLUE_FINDER_TAG = "Blue\n4"
 
 
 def normalize_text(text: str) -> str:
@@ -91,8 +91,8 @@ def find_album_in_music(
     return None
 
 
-def tag_directory_green(dir_path: Path) -> None:
-    """Set the Finder Green tag on dir_path via xattr, preserving any existing tags."""
+def tag_directory_blue(dir_path: Path) -> None:
+    """Set the Finder Blue tag on dir_path via xattr, preserving any existing tags."""
     tags: list[str] = []
     read_res = subprocess.run(
         ["xattr", "-px", FINDER_TAGS_XATTR, str(dir_path)],
@@ -108,10 +108,10 @@ def tag_directory_green(dir_path: Path) -> None:
         except Exception:
             tags = []
 
-    if GREEN_FINDER_TAG in tags:
+    if BLUE_FINDER_TAG in tags:
         return
 
-    tags.append(GREEN_FINDER_TAG)
+    tags.append(BLUE_FINDER_TAG)
     hex_plist = plistlib.dumps(tags, fmt=plistlib.FMT_BINARY).hex()
     subprocess.run(
         ["xattr", "-wx", FINDER_TAGS_XATTR, hex_plist, str(dir_path)],
@@ -176,7 +176,7 @@ def main() -> int:
 
             match_rel_path = find_album_in_music(album, authors, music_entries)
             if match_rel_path is None and file_path.parent.resolve() != cwd:
-                tag_directory_green(file_path.parent)
+                tag_directory_blue(file_path.parent)
 
     return 0
 

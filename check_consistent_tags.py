@@ -9,7 +9,7 @@
 Recursively check each directory of .mp3/.m4a files to ensure every file has an
 album tag and an album artist (or artist) tag, and that all files in the directory
 share the same album, effective artist (album artist if present, else artist),
-and compilation flag. Directories failing this check are tagged Orange in Finder via xattr.
+and compilation flag. Directories failing this check are tagged Purple in Finder via xattr.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from mutagen.mp4 import MP4
 
 AUDIO_EXTENSIONS = {".mp3", ".m4a"}
 FINDER_TAGS_XATTR = "com.apple.metadata:_kMDItemUserTags"
-ORANGE_FINDER_TAG = "Orange\n7"
+PURPLE_FINDER_TAG = "Purple\n3"
 
 
 def _first_nonempty_text(values: object) -> str | None:
@@ -102,8 +102,8 @@ def directory_has_consistent_tags(audio_files: list[Path]) -> bool:
     return True
 
 
-def tag_directory_orange(dir_path: Path) -> None:
-    """Set the Finder Orange tag on dir_path via xattr, preserving any existing tags."""
+def tag_directory_purple(dir_path: Path) -> None:
+    """Set the Finder Purple tag on dir_path via xattr, preserving any existing tags."""
     tags: list[str] = []
     read_res = subprocess.run(
         ["xattr", "-px", FINDER_TAGS_XATTR, str(dir_path)],
@@ -119,10 +119,10 @@ def tag_directory_orange(dir_path: Path) -> None:
         except Exception:
             tags = []
 
-    if ORANGE_FINDER_TAG in tags:
+    if PURPLE_FINDER_TAG in tags:
         return
 
-    tags.append(ORANGE_FINDER_TAG)
+    tags.append(PURPLE_FINDER_TAG)
     hex_plist = plistlib.dumps(tags, fmt=plistlib.FMT_BINARY).hex()
     subprocess.run(
         ["xattr", "-wx", FINDER_TAGS_XATTR, hex_plist, str(dir_path)],
@@ -135,7 +135,7 @@ def main() -> int:
         description=(
             "Recursively verify each folder of .mp3/.m4a files shares the same album "
             "and effective artist (album artist, falling back to artist), tagging "
-            "mismatched folders Orange in Finder."
+            "mismatched folders Purple in Finder."
         )
     )
     parser.add_argument(
@@ -164,7 +164,7 @@ def main() -> int:
             continue
 
         if not directory_has_consistent_tags(audio_files):
-            tag_directory_orange(dir_path)
+            tag_directory_purple(dir_path)
 
     return 0
 
