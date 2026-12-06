@@ -9,8 +9,8 @@
 Recursively scan .m4a and .mp3 files:
 - Computes the 40-char hex SHA-1 hash of the compressed audio packets via
   `ffmpeg -c:a copy -hash sha160 -f hash -`.
-- For .m4a: reads/writes `----:com.apple.iTunes:AUDIO_SHA1` (UTF-8 hex string).
-- For .mp3: reads/writes ID3 `TXXX:AUDIO_SHA1` (UTF-8 hex string).
+- For .m4a: reads/writes `----:com.apple.iTunes:lib_packet_sha1` (UTF-8 hex string).
+- For .mp3: reads/writes ID3 `TXXX:lib_packet_sha1` (UTF-8 hex string).
 - If the hash tag is missing, writes it; if already present, verifies it.
 - Prints equal count in green and mismatched count + paths in red at the end.
 """
@@ -29,8 +29,8 @@ from mutagen.id3 import ID3, ID3NoHeaderError, TXXX
 from mutagen.mp4 import AtomDataType, MP4, MP4FreeForm
 
 AUDIO_EXTENSIONS = {".m4a", ".mp3"}
-MP4_HASH_KEY = "----:com.apple.iTunes:AUDIO_SHA1"
-MP3_HASH_DESC = "AUDIO_SHA1"
+MP4_HASH_KEY = "----:com.apple.iTunes:lib_packet_sha1"
+MP3_HASH_DESC = "lib_packet_sha1"
 MP3_HASH_FRAME_KEY = f"TXXX:{MP3_HASH_DESC}"
 ANSI_GREEN = "\033[32m"
 ANSI_RED = "\033[31m"
@@ -85,7 +85,7 @@ def compute_packet_sha1_hex(ffmpeg: str, audio_path: Path) -> str:
 
 def process_file(ffmpeg: str, audio_path: Path, dry_run: bool) -> tuple[str, Path, str | None]:
     """
-    Inspect or write AUDIO_SHA1 on an .m4a or .mp3 file.
+    Inspect or write lib_packet_sha1 on an .m4a or .mp3 file.
     Returns (status, path, error_detail) where status is one of:
     'written', 'equal', 'mismatch', 'error'.
     """
@@ -144,8 +144,8 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(
         description=(
-            "Recursively write missing AUDIO_SHA1 packet SHA-1 tags (.m4a: AUDIO_SHA1, "
-            ".mp3: TXXX:AUDIO_SHA1) via ffmpeg, and verify existing hash tags."
+            "Recursively write missing lib_packet_sha1 packet SHA-1 tags (.m4a: lib_packet_sha1, "
+            ".mp3: TXXX:lib_packet_sha1) via ffmpeg, and verify existing hash tags."
         )
     )
     parser.add_argument(
