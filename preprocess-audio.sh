@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VBRQ=109
+VBRQ=127
 MUSIC_DIR="${MUSIC_DIR:-}"
 
 while [[ $# -gt 0 ]]; do

@@ -43,7 +43,7 @@ from mutagen.wave import WAVE
 
 SUPPORTED_EXTS = {".flac", ".wav", ".aiff", ".aif", ".m4a"}
 CAF_CODEC = "pcm_f32le"
-MAX_AAC_CLIP_RETRIES = 3
+MAX_AAC_CLIP_RETRIES = 8
 AAC_CLIP_MARGIN_DB = 0.25
 _AFCLIP_ROW_RE = re.compile(
     r"^\s*\d+\.\d+\s+\d+\.\d+\s+\d+\s+[+-]?\d+\.\d+\s+([+-]?\d+\.\d+)\s*$"
@@ -214,7 +214,7 @@ def check_afclip(path: Path) -> tuple[bool, str, float | None]:
         return True, "clean", None
 
     max_db: float | None = None
-    total_line = ""
+    total_lines: list[str] = []
     for line in combined.splitlines():
         m = _AFCLIP_ROW_RE.match(line)
         if m:
@@ -222,13 +222,12 @@ def check_afclip(path: Path) -> tuple[bool, str, float | None]:
             if max_db is None or db > max_db:
                 max_db = db
         elif "total clipped samples" in line:
-            total_line = " ".join(line.split())
+            total_lines.append(" ".join(line.split()))
 
     parts: list[str] = []
     if max_db is not None:
         parts.append(f"max +{max_db:.2f} dB")
-    if total_line:
-        parts.append(total_line)
+    parts.extend(total_lines)
     summary = "; ".join(parts) if parts else combined.strip()[:200]
     return False, summary, max_db
 
@@ -597,7 +596,6 @@ def process_folder(
         "-r", "127",
         "--src-complexity", "bats",
         "--soundcheck-generate",
-        "--media-kind", "Music",
     ]
     encoded_by = " ".join(base_afconvert)
 
@@ -659,9 +657,12 @@ def process_folder(
                         if ff_res.returncode != 0 or not tmp_caf.exists():
                             raise RuntimeError(f"ffmpeg CAF failed on {path}: {ff_res.stderr.strip()}")
 
-                        caf_passed, caf_clip_out, _ = check_afclip(tmp_caf)
+                        caf_passed, caf_clip_out, caf_max_clip_db = check_afclip(tmp_caf)
                         if not caf_passed:
-                            raise RuntimeError(f"afclip failed on CAF for {path}: {caf_clip_out}")
+                            print(f"  [CLIP] {tmp_caf.name} clipped after attenuation ({caf_clip_out})")
+                            tmp_caf.unlink(missing_ok=True)
+                            clipped_tracks.append((path, caf_max_clip_db, caf_clip_out))
+                            continue
 
                         null_ok, null_info = verify_null_test(path, tmp_caf, applied_gain_db, audio_stream)
                         if not null_ok:

@@ -7,11 +7,10 @@
 # ///
 """
 Recursively scan .m4a and .mp3 files:
-- Computes the 20-byte SHA-1 hash of the compressed audio packets via
+- Computes the 40-char hex SHA-1 hash of the compressed audio packets via
   `ffmpeg -c:a copy -hash sha160 -f hash -`.
-- For .m4a: reads/writes `----:com.apple.iTunes:iTunHASH` (20 raw bytes,
-  AtomDataType.UTF8, matching Apple's afhash format).
-- For .mp3: reads/writes ID3 `TXXX:iTunHASH` (40-char lowercase hex SHA-1).
+- For .m4a: reads/writes `----:com.apple.iTunes:AUDIO_SHA1` (UTF-8 hex string).
+- For .mp3: reads/writes ID3 `TXXX:AUDIO_SHA1` (UTF-8 hex string).
 - If the hash tag is missing, writes it; if already present, verifies it.
 - Prints equal count in green and mismatched count + paths in red at the end.
 """
@@ -30,8 +29,8 @@ from mutagen.id3 import ID3, ID3NoHeaderError, TXXX
 from mutagen.mp4 import AtomDataType, MP4, MP4FreeForm
 
 AUDIO_EXTENSIONS = {".m4a", ".mp3"}
-ITUN_HASH_KEY = "----:com.apple.iTunes:iTunHASH"
-MP3_HASH_DESC = "iTunHASH"
+MP4_HASH_KEY = "----:com.apple.iTunes:AUDIO_SHA1"
+MP3_HASH_DESC = "AUDIO_SHA1"
 MP3_HASH_FRAME_KEY = f"TXXX:{MP3_HASH_DESC}"
 ANSI_GREEN = "\033[32m"
 ANSI_RED = "\033[31m"
@@ -53,8 +52,8 @@ def find_audio_files(root: Path) -> list[Path]:
     return audio_files
 
 
-def compute_packet_sha1(ffmpeg: str, audio_path: Path) -> bytes:
-    """Return the 20-byte SHA-1 digest of raw compressed audio packets via ffmpeg."""
+def compute_packet_sha1_hex(ffmpeg: str, audio_path: Path) -> str:
+    """Return the 40-char lowercase hex SHA-1 digest of raw compressed audio packets via ffmpeg."""
     res = subprocess.run(
         [
             ffmpeg,
@@ -68,6 +67,8 @@ def compute_packet_sha1(ffmpeg: str, audio_path: Path) -> bytes:
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if res.returncode != 0:
@@ -75,39 +76,39 @@ def compute_packet_sha1(ffmpeg: str, audio_path: Path) -> bytes:
     out = res.stdout.strip()
     if "=" not in out:
         raise RuntimeError(f"Unexpected ffmpeg hash output: {out!r}")
-    hex_digest = out.split("=", 1)[1].strip()
+    hex_digest = out.split("=", 1)[1].strip().lower()
     raw = bytes.fromhex(hex_digest)
     if len(raw) != 20:
         raise RuntimeError(f"Expected 20-byte SHA-1 digest, got {len(raw)} bytes")
-    return raw
+    return hex_digest
 
 
 def process_file(ffmpeg: str, audio_path: Path, dry_run: bool) -> tuple[str, Path, str | None]:
     """
-    Inspect or write iTunHASH on an .m4a or .mp3 file.
+    Inspect or write AUDIO_SHA1 on an .m4a or .mp3 file.
     Returns (status, path, error_detail) where status is one of:
     'written', 'equal', 'mismatch', 'error'.
     """
     ext = audio_path.suffix.lower()
     try:
-        current_hash = compute_packet_sha1(ffmpeg, audio_path)
+        current_hex = compute_packet_sha1_hex(ffmpeg, audio_path)
 
         if ext == ".m4a":
             mp4 = MP4(audio_path)
-            existing = mp4.tags.get(ITUN_HASH_KEY) if mp4.tags else None
-            if not existing:
+            existing = mp4.tags.get(MP4_HASH_KEY) if mp4.tags else None
+            stored_hex = bytes(existing[0]).decode("utf-8", errors="replace").strip().lower() if existing else ""
+            if not stored_hex:
                 if not dry_run:
                     if mp4.tags is None:
                         mp4.add_tags()
                     assert mp4.tags is not None
-                    mp4.tags[ITUN_HASH_KEY] = [
-                        MP4FreeForm(current_hash, dataformat=AtomDataType.UTF8)
+                    mp4.tags[MP4_HASH_KEY] = [
+                        MP4FreeForm(current_hex.encode("utf-8"), dataformat=AtomDataType.UTF8)
                     ]
                     mp4.save()
                 return "written", audio_path, None
 
-            stored_hash = bytes(existing[0])
-            return ("equal" if current_hash == stored_hash else "mismatch"), audio_path, None
+            return ("equal" if current_hex == stored_hex else "mismatch"), audio_path, None
 
         if ext == ".mp3":
             try:
@@ -121,7 +122,6 @@ def process_file(ffmpeg: str, audio_path: Path, dry_run: bool) -> tuple[str, Pat
                 if existing_frame is not None and getattr(existing_frame, "text", None)
                 else ""
             )
-            current_hex = current_hash.hex()
 
             if not stored_hex:
                 if not dry_run:
@@ -144,8 +144,8 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(
         description=(
-            "Recursively write missing iTunHASH packet SHA-1 tags (.m4a: iTunHASH, "
-            ".mp3: TXXX:iTunHASH) via ffmpeg, and verify existing hash tags."
+            "Recursively write missing AUDIO_SHA1 packet SHA-1 tags (.m4a: AUDIO_SHA1, "
+            ".mp3: TXXX:AUDIO_SHA1) via ffmpeg, and verify existing hash tags."
         )
     )
     parser.add_argument(
