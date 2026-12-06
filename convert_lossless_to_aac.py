@@ -51,6 +51,9 @@ AAC_CLIP_MARGIN_DB = 0.25
 GAPLESS_WINDOW_SEC = 0.020
 GAPLESS_MIN_RMS_DB = -55.0
 GAPLESS_MAX_RMS_DIFF_DB = 3.0
+GAPLESS_LPC_ORDER = 12
+GAPLESS_LPC_MAX_RMS_RATIO = 4.0
+GAPLESS_LPC_MAX_PEAK_RATIO = 1.5
 _AFCLIP_ROW_RE = re.compile(
     r"^\s*\d+\.\d+\s+\d+\.\d+\s+\d+\s+[+-]?\d+\.\d+\s+([+-]?\d+\.\d+)\s*$"
 )
@@ -631,6 +634,57 @@ def _read_boundary_pcm(path: Path, from_end: bool, sample_rate: int | None) -> a
     return samples
 
 
+def _levinson_durbin(r: list[float], order: int) -> list[float]:
+    """Solve Yule-Walker equations for AR(order) predictor coefficients a[1..order]."""
+    a = [0.0] * (order + 1)
+    e = r[0]
+    if e <= 1e-18:
+        return a
+    for k in range(1, order + 1):
+        acc = r[k]
+        for j in range(1, k):
+            acc -= a[j] * r[k - j]
+        lam = acc / e
+        a_new = a[:]
+        a_new[k] = lam
+        for j in range(1, k):
+            a_new[j] = a[j] - lam * a[k - j]
+        a = a_new
+        e *= 1.0 - lam * lam
+        if e <= 1e-18:
+            break
+    return a
+
+
+def _lpc_seam_ratios(a_sig: list[float], b_sig: list[float], order: int = GAPLESS_LPC_ORDER) -> tuple[float, float]:
+    """
+    Fit AR(order) on a_sig to predict b_sig[0..3] forward, and on reversed b_sig to predict
+    reversed a_sig[0..3] backward. Returns (max_seam_vs_interior_rms, max_seam_vs_interior_peak).
+    """
+    def _one_dir(train: list[float], target: list[float]) -> tuple[float, float]:
+        n = len(train)
+        r = [sum(train[i] * train[i - k] for i in range(k, n)) / n for k in range(order + 1)]
+        r[0] *= 1.0001
+        coef = _levinson_durbin(r, order)
+        int_errs = [
+            abs(train[i] - sum(coef[k] * train[i - k] for k in range(1, order + 1)))
+            for i in range(order, n)
+        ]
+        rms_err = math.sqrt(sum(e * e for e in int_errs) / len(int_errs)) + 1e-12
+        max_err = max(int_errs) + 1e-12
+        hist = train[-order:] + target[:4]
+        seam_errs = [
+            abs(hist[order + m] - sum(coef[k] * hist[order + m - k] for k in range(1, order + 1)))
+            for m in range(4)
+        ]
+        seam_peak = max(seam_errs)
+        return seam_peak / rms_err, seam_peak / max_err
+
+    fwd_rms, fwd_max = _one_dir(a_sig, b_sig)
+    bwd_rms, bwd_max = _one_dir(list(reversed(b_sig)), list(reversed(a_sig)))
+    return max(fwd_rms, bwd_rms), max(fwd_max, bwd_max)
+
+
 def is_gapless_boundary(
     prev_path: Path,
     next_path: Path,
@@ -710,6 +764,13 @@ def is_gapless_boundary(
         if seam_d1 > d1_lim or seam_d2 > d2_lim:
             return False
 
+        # Bidirectional LPC seam prediction check (rejects harmonically unrelated splices)
+        lpc_rms_ratio, lpc_peak_ratio = _lpc_seam_ratios(a, b, order=GAPLESS_LPC_ORDER)
+        lpc_rms_lim = GAPLESS_LPC_MAX_RMS_RATIO * (1.5 if sr_a != sr_b else 1.0)
+        lpc_peak_lim = GAPLESS_LPC_MAX_PEAK_RATIO * (1.5 if sr_a != sr_b else 1.0)
+        if lpc_rms_ratio > lpc_rms_lim or lpc_peak_ratio > lpc_peak_lim:
+            return False
+
     return True
 
 
@@ -778,6 +839,7 @@ def process_folder(
     vbrq: int,
     target_dbtp: float,
     dry_run: bool,
+    gapless: bool = False,
 ) -> tuple[int, int]:
     """Normalize headroom per folder (via temp 32-bit float CAF) and encode directly to AAC."""
     eligible: list[tuple[Path, dict, dict, float]] = []
@@ -838,10 +900,12 @@ def process_folder(
     ]
     encoded_by = " ".join(base_afconvert)
 
-    gapless_links = detect_gapless_links(eligible)
-    for path, (_before, after) in gapless_links.items():
-        if after is not None:
-            print(f"  [GAPLESS] {path.name} <-> {after.name} (continuous waveform detected)")
+    gapless_links: dict[Path, tuple[Path | None, Path | None]] = {}
+    if gapless:
+        gapless_links = detect_gapless_links(eligible)
+        for path, (_before, after) in gapless_links.items():
+            if after is not None:
+                print(f"  [GAPLESS] {path.name} <-> {after.name} (continuous waveform detected)")
 
     if dry_run:
         for path, _probe, _audio_stream, true_peak in eligible:
@@ -1057,7 +1121,15 @@ def main() -> int:
         action="store_true",
         help="Measure peaks and preview actions without modifying files.",
     )
+    parser.add_argument(
+        "--gapless",
+        action="store_true",
+        help="Enable continuity-gated --gapless-before/--gapless-after encoding.",
+    )
     args = parser.parse_args()
+
+    if not args.gapless:
+        print("Not doing gapless (pass --gapless to enable continuity-gated gapless).")
 
     files = discover_files(args.paths, recursive=not args.no_recursive)
     if not files:
@@ -1077,6 +1149,7 @@ def main() -> int:
             vbrq=args.vbrq,
             target_dbtp=args.target,
             dry_run=args.dry_run,
+            gapless=args.gapless,
         )
         total_converted += conv
         total_skipped += skip
