@@ -2,8 +2,8 @@
 """
 Recursively optimize .png, .jpg, and .jpeg files (case-insensitive) via `cjpegli -q 90 --xyb`:
 - Skips .jpg/.jpeg files <= 500 KiB (no size floor for .png).
-- Keeps original dimensions if both width and height <= 3000; otherwise resizes
-  to max 3000px (preserving aspect ratio) via `sips` before encoding with `cjpegli`.
+- Keeps original dimensions if both width and height <= 2000; otherwise resizes
+  to max 2000px (preserving aspect ratio) via `sips` before encoding with `cjpegli`.
 - If the new JPEG is strictly smaller than the original, trashes the original and
   keeps the new .jpg; otherwise, trashes the new file and keeps the original.
 """
@@ -20,7 +20,7 @@ import tempfile
 from pathlib import Path
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
-MAX_DIMENSION = 3000
+MAX_DIMENSION = 2000
 MIN_JPG_SIZE_BYTES = 500 * 1024
 CJPEGLI_QUALITY = 90
 WIDTH_RE = re.compile(r"pixelWidth:\s*(\d+)")
@@ -62,12 +62,16 @@ def process_image(
     image_path: Path,
     root: Path,
     dry_run: bool,
+    max_dim: int = MAX_DIMENSION,
+    min_jpg_kib: int = MIN_JPG_SIZE_BYTES // 1024,
+    quality: int = CJPEGLI_QUALITY,
 ) -> str:
     """Process one image file. Returns 'optimized', 'kept', 'skipped', or 'error'."""
     rel_src = image_path.relative_to(root)
     orig_size = image_path.stat().st_size
-    if image_path.suffix.lower() in {".jpg", ".jpeg"} and orig_size <= MIN_JPG_SIZE_BYTES:
-        print(f"[SKIP] .jpg <= 500 KiB ({orig_size} B): {rel_src}")
+    min_jpg_bytes = min_jpg_kib * 1024
+    if image_path.suffix.lower() in {".jpg", ".jpeg"} and min_jpg_bytes > 0 and orig_size <= min_jpg_bytes:
+        print(f"[SKIP] .jpg <= {min_jpg_kib} KiB ({orig_size} B): {rel_src}")
         return "skipped"
 
     dest = image_path.with_suffix(".jpg")
@@ -81,10 +85,10 @@ def process_image(
         return "error"
 
     width, height = dims
-    resize = width > MAX_DIMENSION or height > MAX_DIMENSION
+    resize = width > max_dim or height > max_dim
 
     if dry_run:
-        resize_note = f"resize to max {MAX_DIMENSION}px + cjpegli -q {CJPEGLI_QUALITY} --xyb" if resize else f"keep {width}x{height} + cjpegli -q {CJPEGLI_QUALITY} --xyb"
+        resize_note = f"resize to max {max_dim}px + cjpegli -q {quality} --xyb" if resize else f"keep {width}x{height} + cjpegli -q {quality} --xyb"
         print(f"[DRY RUN] Would convert ({resize_note}) on {rel_src}")
         return "optimized"
 
@@ -100,7 +104,7 @@ def process_image(
             os.close(fd_png)
             resized_png = Path(tmp_png_name)
             sips_res = subprocess.run(
-                [sips, "-Z", str(MAX_DIMENSION), "-s", "format", "png", str(image_path), "--out", str(resized_png)],
+                [sips, "-Z", str(max_dim), "-s", "format", "png", str(image_path), "--out", str(resized_png)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -113,7 +117,7 @@ def process_image(
             encode_input = resized_png
 
         res = subprocess.run(
-            [cjpegli, "-q", str(CJPEGLI_QUALITY), "--xyb", str(encode_input), str(new_path)],
+            [cjpegli, "-q", str(quality), "--xyb", str(encode_input), str(new_path)],
             capture_output=True,
             text=True,
             check=False,
@@ -130,7 +134,7 @@ def process_image(
             )
             if sips_res.returncode == 0 and resized_png.exists() and resized_png.stat().st_size > 0:
                 res = subprocess.run(
-                    [cjpegli, "-q", str(CJPEGLI_QUALITY), "--xyb", str(resized_png), str(new_path)],
+                    [cjpegli, "-q", str(quality), "--xyb", str(resized_png), str(new_path)],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -195,11 +199,39 @@ def main() -> int:
         help="Root directory to recursively scan (default: current directory)",
     )
     parser.add_argument(
+        "--max-dim",
+        type=int,
+        default=MAX_DIMENSION,
+        help=f"Max width/height in pixels before resizing (default: {MAX_DIMENSION})",
+    )
+    parser.add_argument(
+        "--min-jpg-kib",
+        type=int,
+        default=MIN_JPG_SIZE_BYTES // 1024,
+        help=f"Skip .jpg/.jpeg files <= this size in KiB; 0 disables floor (default: {MIN_JPG_SIZE_BYTES // 1024})",
+    )
+    parser.add_argument(
+        "-q", "--quality",
+        type=int,
+        default=CJPEGLI_QUALITY,
+        help=f"cjpegli quality 1-100 (default: {CJPEGLI_QUALITY})",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Preview sips conversions without modifying any files",
+        help="Preview conversions without modifying any files",
     )
     args = parser.parse_args()
+
+    if args.max_dim <= 0:
+        print("Error: --max-dim must be > 0", file=sys.stderr)
+        return 1
+    if args.min_jpg_kib < 0:
+        print("Error: --min-jpg-kib must be >= 0", file=sys.stderr)
+        return 1
+    if not (1 <= args.quality <= 100):
+        print("Error: --quality must be between 1 and 100", file=sys.stderr)
+        return 1
 
     root = Path(args.directory).resolve()
     if not root.is_dir():
@@ -227,7 +259,17 @@ def main() -> int:
     errors = 0
 
     for image_path in images:
-        status = process_image(sips, cjpegli, trash, image_path, root, dry_run=args.dry_run)
+        status = process_image(
+            sips,
+            cjpegli,
+            trash,
+            image_path,
+            root,
+            dry_run=args.dry_run,
+            max_dim=args.max_dim,
+            min_jpg_kib=args.min_jpg_kib,
+            quality=args.quality,
+        )
         if status == "optimized":
             optimized += 1
         elif status == "kept":
