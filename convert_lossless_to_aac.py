@@ -26,7 +26,10 @@ Unified lossless-to-AAC converter with album-level True Peak headroom normalizat
 from __future__ import annotations
 
 import argparse
+import array
+from collections import defaultdict
 import json
+import math
 import os
 import re
 import shutil
@@ -45,6 +48,9 @@ SUPPORTED_EXTS = {".flac", ".wav", ".aiff", ".aif", ".m4a"}
 CAF_CODEC = "pcm_f32le"
 MAX_AAC_CLIP_RETRIES = 8
 AAC_CLIP_MARGIN_DB = 0.25
+GAPLESS_WINDOW_SEC = 0.020
+GAPLESS_MIN_RMS_DB = -55.0
+GAPLESS_MAX_RMS_DIFF_DB = 3.0
 _AFCLIP_ROW_RE = re.compile(
     r"^\s*\d+\.\d+\s+\d+\.\d+\s+\d+\s+[+-]?\d+\.\d+\s+([+-]?\d+\.\d+)\s*$"
 )
@@ -533,6 +539,239 @@ def discover_files(paths: list[str], recursive: bool) -> list[Path]:
     return files
 
 
+def extract_album_disc_track(path: Path, probe: dict) -> tuple[str | None, int | None, int | None]:
+    """Return (album, disc_num, track_num) from source tags; missing values are None."""
+    ext = path.suffix.lower()
+    album: str | None = None
+    disc: int | None = None
+    track: int | None = None
+
+    try:
+        if ext == ".flac":
+            src = FLAC(path)
+            raw_alb = _cleaned_strs(src.get("album"))
+            if raw_alb:
+                album = raw_alb[0]
+            t_num, _ = _read_flac_pair(src, "tracknumber", ("totaltracks", "tracktotal"))
+            d_num, _ = _read_flac_pair(src, "discnumber", ("totaldiscs", "disctotal"))
+            track = t_num if t_num > 0 else None
+            disc = d_num if d_num > 0 else None
+        elif ext == ".m4a":
+            src = MP4(path)
+            if src.tags:
+                raw_alb = _cleaned_strs(src.tags.get("\xa9alb"))
+                if raw_alb:
+                    album = raw_alb[0]
+                trkn = src.tags.get("trkn")
+                if trkn and isinstance(trkn[0], tuple) and trkn[0][0] > 0:
+                    track = int(trkn[0][0])
+                disk = src.tags.get("disk")
+                if disk and isinstance(disk[0], tuple) and disk[0][0] > 0:
+                    disc = int(disk[0][0])
+        elif ext in {".wav", ".aiff", ".aif"}:
+            container = WAVE(path) if ext == ".wav" else AIFF(path)
+            tags = container.tags
+            if isinstance(tags, ID3):
+                raw_alb = _id3_text_values(tags, "TALB")
+                if raw_alb:
+                    album = raw_alb[0]
+                raw_trck = _id3_text_values(tags, "TRCK")
+                if raw_trck:
+                    t_num = _parse_int_part(raw_trck[0], 0)
+                    track = t_num if t_num > 0 else None
+                raw_tpos = _id3_text_values(tags, "TPOS")
+                if raw_tpos:
+                    d_num = _parse_int_part(raw_tpos[0], 0)
+                    disc = d_num if d_num > 0 else None
+    except Exception:
+        pass
+
+    # Fallback to ffprobe format tags for any missing fields
+    raw_tags = {
+        str(k).lower(): str(v).strip()
+        for k, v in probe.get("format", {}).get("tags", {}).items()
+        if str(v).strip()
+    }
+    if album is None and "album" in raw_tags:
+        album = raw_tags["album"]
+    if track is None:
+        for key in ("track", "tracknumber"):
+            if key in raw_tags:
+                t_num = _parse_int_part(raw_tags[key], 0)
+                if t_num > 0:
+                    track = t_num
+                    break
+    if disc is None:
+        for key in ("disc", "discnumber"):
+            if key in raw_tags:
+                d_num = _parse_int_part(raw_tags[key], 0)
+                if d_num > 0:
+                    disc = d_num
+                    break
+
+    return album, disc, track
+
+
+def _read_boundary_pcm(path: Path, from_end: bool, sample_rate: int | None) -> array.array:
+    """Decode ~60 ms from the start or end of an audio file as interleaved f32le samples."""
+    cmd = ["ffmpeg", "-v", "error"]
+    if from_end:
+        cmd += ["-sseof", "-0.06", "-i", str(path)]
+    else:
+        cmd += ["-i", str(path), "-t", "0.06"]
+    cmd += ["-vn", "-map", "0:a:0"]
+    if sample_rate is not None:
+        cmd += ["-ar", str(sample_rate)]
+    cmd += ["-f", "f32le", "-"]
+    res = subprocess.run(cmd, capture_output=True, check=False)
+    if res.returncode != 0 or not res.stdout:
+        return array.array("f")
+    samples = array.array("f")
+    samples.frombytes(res.stdout)
+    return samples
+
+
+def is_gapless_boundary(
+    prev_path: Path,
+    next_path: Path,
+    prev_stream: dict,
+    next_stream: dict,
+) -> bool:
+    """Return True if prev_path's tail and next_path's head form a continuous audio waveform."""
+    ch_a = int(prev_stream.get("channels") or 0)
+    ch_b = int(next_stream.get("channels") or 0)
+    if ch_a < 1 or ch_a != ch_b:
+        return False
+
+    sr_a = int(prev_stream.get("sample_rate") or 0)
+    sr_b = int(next_stream.get("sample_rate") or 0)
+    if sr_a <= 0 or sr_b <= 0:
+        return False
+
+    check_sr = min(sr_a, sr_b)
+    resample_a = check_sr if sr_a != check_sr else None
+    resample_b = check_sr if sr_b != check_sr else None
+
+    tail_all = _read_boundary_pcm(prev_path, from_end=True, sample_rate=resample_a)
+    head_all = _read_boundary_pcm(next_path, from_end=False, sample_rate=resample_b)
+
+    frames_a = len(tail_all) // ch_a
+    frames_b = len(head_all) // ch_b
+    win = max(64, int(round(GAPLESS_WINDOW_SEC * check_sr)))
+    if frames_a < win or frames_b < win:
+        return False
+
+    # Slice exact last `win` frames of prev and first `win` frames of next
+    a_start = (frames_a - win) * ch_a
+    b_end = win * ch_b
+
+    for ch in range(ch_a):
+        a = [tail_all[a_start + i * ch_a + ch] for i in range(win)]
+        b = [head_all[i * ch_b + ch] for i in range(win)]
+
+        rms_a = math.sqrt(sum(x * x for x in a) / win)
+        rms_b = math.sqrt(sum(x * x for x in b) / win)
+        if rms_a <= 0.0 or rms_b <= 0.0:
+            return False
+
+        db_a = 20.0 * math.log10(rms_a)
+        db_b = 20.0 * math.log10(rms_b)
+        if db_a < GAPLESS_MIN_RMS_DB or db_b < GAPLESS_MIN_RMS_DB:
+            return False
+        if abs(db_a - db_b) > GAPLESS_MAX_RMS_DIFF_DB:
+            return False
+
+        # Local 1st-difference (step) and 2nd-difference (slope change) statistics
+        d1_local = [abs(a[i] - a[i - 1]) for i in range(1, win)] + [
+            abs(b[i] - b[i - 1]) for i in range(1, win)
+        ]
+        d2_local = [abs(a[i] - 2.0 * a[i - 1] + a[i - 2]) for i in range(2, win)] + [
+            abs(b[i] - 2.0 * b[i - 1] + b[i - 2]) for i in range(2, win)
+        ]
+
+        d1_max = max(d1_local)
+        d1_rms = math.sqrt(sum(x * x for x in d1_local) / len(d1_local))
+        d2_max = max(d2_local)
+        d2_rms = math.sqrt(sum(x * x for x in d2_local) / len(d2_local))
+
+        seam_d1 = abs(b[0] - a[-1])
+        seam_d2 = max(
+            abs(b[0] - 2.0 * a[-1] + a[-2]),
+            abs(b[1] - 2.0 * b[0] + a[-1]),
+        )
+
+        # Allow small extra tolerance when one track was resampled for comparison
+        d1_lim = max(d1_max * 1.15, d1_rms * 3.0)
+        d2_lim = max(d2_max * 1.25, d2_rms * 3.5)
+        if sr_a != sr_b:
+            d1_lim = max(d1_max * 1.35, d1_rms * 3.5)
+            d2_lim = max(d2_max * 1.50, d2_rms * 4.5)
+
+        if seam_d1 > d1_lim or seam_d2 > d2_lim:
+            return False
+
+    return True
+
+
+def detect_gapless_links(
+    eligible: list[tuple[Path, dict, dict, float]],
+) -> dict[Path, tuple[Path | None, Path | None]]:
+    """
+    Detect true gapless pairs within a single folder:
+    - Requires matching non-empty album and consecutive track numbers (N -> N+1).
+    - Detects disc number; defaults missing disc to 1 when all tracks in the album
+      have no disc or only disc 1 / missing.
+    - Does not require identical sample rates.
+    - Gates each candidate pair on waveform continuity at the boundary.
+    Returns {path: (gapless_before_path, gapless_after_path)}.
+    """
+    by_album: dict[str, list[tuple[Path, dict, int | None, int]]] = defaultdict(list)
+    for path, probe, audio_stream, _peak in eligible:
+        album, disc, track = extract_album_disc_track(path, probe)
+        if not album or track is None:
+            continue
+        by_album[album].append((path, audio_stream, disc, track))
+
+    before_map: dict[Path, Path] = {}
+    after_map: dict[Path, Path] = {}
+
+    for _album, items in by_album.items():
+        raw_discs = {item[2] for item in items}
+        default_missing_to_one = raw_discs.issubset({None, 1})
+
+        by_disc: dict[int, dict[int, list[tuple[Path, dict]]]] = defaultdict(lambda: defaultdict(list))
+        for path, audio_stream, disc, track in items:
+            if disc is None:
+                if not default_missing_to_one:
+                    continue
+                eff_disc = 1
+            else:
+                eff_disc = disc
+            by_disc[eff_disc][track].append((path, audio_stream))
+
+        for _disc_num, tracks_map in by_disc.items():
+            for track_num in sorted(tracks_map):
+                next_num = track_num + 1
+                if next_num not in tracks_map:
+                    continue
+                # Skip ambiguous duplicate track numbers within the same album+disc
+                if len(tracks_map[track_num]) != 1 or len(tracks_map[next_num]) != 1:
+                    continue
+                prev_path, prev_stream = tracks_map[track_num][0]
+                next_path, next_stream = tracks_map[next_num][0]
+                if is_gapless_boundary(prev_path, next_path, prev_stream, next_stream):
+                    after_map[prev_path] = next_path
+                    before_map[next_path] = prev_path
+
+    links: dict[Path, tuple[Path | None, Path | None]] = {}
+    for path, _probe, _stream, _peak in eligible:
+        b = before_map.get(path)
+        a = after_map.get(path)
+        if b is not None or a is not None:
+            links[path] = (b, a)
+    return links
+
+
 def process_folder(
     dir_path: Path,
     files: list[Path],
@@ -599,11 +838,25 @@ def process_folder(
     ]
     encoded_by = " ".join(base_afconvert)
 
+    gapless_links = detect_gapless_links(eligible)
+    for path, (_before, after) in gapless_links.items():
+        if after is not None:
+            print(f"  [GAPLESS] {path.name} <-> {after.name} (continuous waveform detected)")
+
     if dry_run:
         for path, _probe, _audio_stream, true_peak in eligible:
             dest_m4a = path.with_suffix(".m4a")
             gain_note = f"gain={applied_gain_db:+.4f} dB" if applied_gain_db < 0.0 else "no attenuation"
-            print(f"  [PROC] {path.name} -> {dest_m4a.name} (peak={true_peak:+.2f} dBTP, {gain_note})")
+            before_p, after_p = gapless_links.get(path, (None, None))
+            gapless_note = ""
+            if before_p or after_p:
+                parts = []
+                if before_p:
+                    parts.append("before")
+                if after_p:
+                    parts.append("after")
+                gapless_note = f", gapless={'+'.join(parts)}"
+            print(f"  [PROC] {path.name} -> {dest_m4a.name} (peak={true_peak:+.2f} dBTP, {gain_note}{gapless_note})")
         return len(eligible), skipped
 
     converted = 0
@@ -615,25 +868,16 @@ def process_folder(
                 attempt_dir = tmp_root / f"attempt_{attempt}"
                 attempt_dir.mkdir()
 
-                staged: list[tuple[Path, dict, Path, Path, str]] = []
+                staged: list[tuple[Path, dict, Path, Path, str, str]] = []
                 clipped_tracks: list[tuple[Path, float | None, str]] = []
 
-                for path, probe, audio_stream, true_peak in eligible:
-                    dest_m4a = path.with_suffix(".m4a")
-                    tmp_m4a = attempt_dir / dest_m4a.name
-                    gain_note = (
-                        f"gain={applied_gain_db:+.4f} dB"
-                        if applied_gain_db < 0.0
-                        else "no attenuation"
-                    )
-                    retry_tag = f", retry {attempt}" if attempt > 0 else ""
-                    print(
-                        f"  [PROC] {path.name} -> {dest_m4a.name} "
-                        f"(peak={true_peak:+.2f} dBTP, {gain_note}{retry_tag})"
-                    )
+                # Phase 1: prepare encode inputs (all attenuated CAFs must exist before gapless AAC encodes)
+                encode_inputs: dict[Path, Path] = {}
+                verify_notes: dict[Path, str] = {}
+                tmp_cafs: list[Path] = []
 
+                for path, probe, audio_stream, true_peak in eligible:
                     encode_input = path
-                    tmp_caf: Path | None = None
                     verify_note = "direct"
 
                     if applied_gain_db < 0.0:
@@ -651,16 +895,16 @@ def process_folder(
                             ],
                             capture_output=True,
                             text=True,
-        encoding="utf-8",
-        errors="replace",
+                            encoding="utf-8",
+                            errors="replace",
                         )
                         if ff_res.returncode != 0 or not tmp_caf.exists():
                             raise RuntimeError(f"ffmpeg CAF failed on {path}: {ff_res.stderr.strip()}")
+                        tmp_cafs.append(tmp_caf)
 
                         caf_passed, caf_clip_out, caf_max_clip_db = check_afclip(tmp_caf)
                         if not caf_passed:
                             print(f"  [CLIP] {tmp_caf.name} clipped after attenuation ({caf_clip_out})")
-                            tmp_caf.unlink(missing_ok=True)
                             clipped_tracks.append((path, caf_max_clip_db, caf_clip_out))
                             continue
 
@@ -671,32 +915,71 @@ def process_folder(
                         encode_input = tmp_caf
                         verify_note = f"CAF afclip clean; {null_info}"
 
-                    af_res = subprocess.run(
-                        [*base_afconvert, str(encode_input), str(tmp_m4a)],
-                        capture_output=True,
-                        text=True,
-        encoding="utf-8",
-        errors="replace",
-                    )
-                    if tmp_caf is not None:
-                        tmp_caf.unlink(missing_ok=True)
+                    encode_inputs[path] = encode_input
+                    verify_notes[path] = verify_note
 
-                    if af_res.returncode != 0 or not tmp_m4a.exists() or tmp_m4a.stat().st_size == 0:
-                        err = af_res.stderr.strip() or f"afconvert exited with {af_res.returncode}"
-                        raise RuntimeError(f"afconvert failed on {path}: {err}")
+                # Phase 2: encode all tracks to AAC (only if all CAFs passed)
+                if not clipped_tracks:
+                    for path, probe, audio_stream, true_peak in eligible:
+                        dest_m4a = path.with_suffix(".m4a")
+                        tmp_m4a = attempt_dir / dest_m4a.name
+                        gain_note = (
+                            f"gain={applied_gain_db:+.4f} dB"
+                            if applied_gain_db < 0.0
+                            else "no attenuation"
+                        )
+                        retry_tag = f", retry {attempt}" if attempt > 0 else ""
 
-                    aac_passed, aac_clip_summary, aac_max_clip_db = check_afclip(tmp_m4a)
-                    if not aac_passed:
-                        print(f"  [CLIP] {dest_m4a.name} clipped after AAC encode ({aac_clip_summary})")
-                        clipped_tracks.append((path, aac_max_clip_db, aac_clip_summary))
-                    else:
-                        staged.append(
-                            (path, probe, dest_m4a, tmp_m4a, f"{verify_note}; AAC afclip clean")
+                        af_cmd = [*base_afconvert]
+                        encoded_by_parts = [*base_afconvert]
+                        before_p, after_p = gapless_links.get(path, (None, None))
+                        gapless_parts: list[str] = []
+                        if before_p is not None and before_p in encode_inputs:
+                            af_cmd += ["--gapless-before", str(encode_inputs[before_p])]
+                            encoded_by_parts.append("--gapless-before")
+                            gapless_parts.append("before")
+                        if after_p is not None and after_p in encode_inputs:
+                            af_cmd += ["--gapless-after", str(encode_inputs[after_p])]
+                            encoded_by_parts.append("--gapless-after")
+                            gapless_parts.append("after")
+                        track_encoded_by = " ".join(encoded_by_parts)
+                        gapless_tag = f", gapless={'+'.join(gapless_parts)}" if gapless_parts else ""
+
+                        print(
+                            f"  [PROC] {path.name} -> {dest_m4a.name} "
+                            f"(peak={true_peak:+.2f} dBTP, {gain_note}{gapless_tag}{retry_tag})"
                         )
 
+                        af_res = subprocess.run(
+                            [*af_cmd, str(encode_inputs[path]), str(tmp_m4a)],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                        )
+
+                        if af_res.returncode != 0 or not tmp_m4a.exists() or tmp_m4a.stat().st_size == 0:
+                            err = af_res.stderr.strip() or f"afconvert exited with {af_res.returncode}"
+                            raise RuntimeError(f"afconvert failed on {path}: {err}")
+
+                        aac_passed, aac_clip_summary, aac_max_clip_db = check_afclip(tmp_m4a)
+                        if not aac_passed:
+                            print(f"  [CLIP] {dest_m4a.name} clipped after AAC encode ({aac_clip_summary})")
+                            clipped_tracks.append((path, aac_max_clip_db, aac_clip_summary))
+                        else:
+                            note = verify_notes[path]
+                            if gapless_parts:
+                                note = f"{note}; gapless={'+'.join(gapless_parts)}"
+                            staged.append(
+                                (path, probe, dest_m4a, tmp_m4a, f"{note}; AAC afclip clean", track_encoded_by)
+                            )
+
+                for caf_file in tmp_cafs:
+                    caf_file.unlink(missing_ok=True)
+
                 if not clipped_tracks:
-                    for path, probe, dest_m4a, tmp_m4a, verify_note in staged:
-                        copy_source_tags_to_m4a(path, tmp_m4a, probe, encoded_by=encoded_by)
+                    for path, probe, dest_m4a, tmp_m4a, verify_note, track_encoded_by in staged:
+                        copy_source_tags_to_m4a(path, tmp_m4a, probe, encoded_by=track_encoded_by)
                         if dest_m4a == path:
                             os.replace(tmp_m4a, dest_m4a)
                             print(f"  [DONE] {dest_m4a.name} ({verify_note}; replaced ALAC in-place)")
