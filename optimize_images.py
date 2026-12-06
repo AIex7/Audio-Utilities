@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Recursively optimize .png, .jpg, and .jpeg files (case-insensitive) via `cjpegli -q 86`:
-- Skips files <= 300 KiB.
-- Keeps original dimensions if both width and height <= 1400; otherwise resizes
-  to max 1400px (preserving aspect ratio) via `sips` before encoding with `cjpegli`.
+Recursively optimize .png, .jpg, and .jpeg files (case-insensitive) via `cjpegli -q 90 --xyb`:
+- Skips .jpg/.jpeg files <= 500 KiB (no size floor for .png).
+- Keeps original dimensions if both width and height <= 3000; otherwise resizes
+  to max 3000px (preserving aspect ratio) via `sips` before encoding with `cjpegli`.
 - If the new JPEG is strictly smaller than the original, trashes the original and
   keeps the new .jpg; otherwise, trashes the new file and keeps the original.
 """
@@ -20,9 +20,9 @@ import tempfile
 from pathlib import Path
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
-MAX_DIMENSION = 1400
-MIN_SIZE_BYTES = 300 * 1024
-CJPEGLI_QUALITY = 86
+MAX_DIMENSION = 3000
+MIN_JPG_SIZE_BYTES = 500 * 1024
+CJPEGLI_QUALITY = 90
 WIDTH_RE = re.compile(r"pixelWidth:\s*(\d+)")
 HEIGHT_RE = re.compile(r"pixelHeight:\s*(\d+)")
 
@@ -66,8 +66,8 @@ def process_image(
     """Process one image file. Returns 'optimized', 'kept', 'skipped', or 'error'."""
     rel_src = image_path.relative_to(root)
     orig_size = image_path.stat().st_size
-    if orig_size <= MIN_SIZE_BYTES:
-        print(f"[SKIP] <= 300 KiB ({orig_size} B): {rel_src}")
+    if image_path.suffix.lower() in {".jpg", ".jpeg"} and orig_size <= MIN_JPG_SIZE_BYTES:
+        print(f"[SKIP] .jpg <= 500 KiB ({orig_size} B): {rel_src}")
         return "skipped"
 
     dest = image_path.with_suffix(".jpg")
@@ -84,7 +84,7 @@ def process_image(
     resize = width > MAX_DIMENSION or height > MAX_DIMENSION
 
     if dry_run:
-        resize_note = f"resize to max {MAX_DIMENSION}px + cjpegli -q {CJPEGLI_QUALITY}" if resize else f"keep {width}x{height} + cjpegli -q {CJPEGLI_QUALITY}"
+        resize_note = f"resize to max {MAX_DIMENSION}px + cjpegli -q {CJPEGLI_QUALITY} --xyb" if resize else f"keep {width}x{height} + cjpegli -q {CJPEGLI_QUALITY} --xyb"
         print(f"[DRY RUN] Would convert ({resize_note}) on {rel_src}")
         return "optimized"
 
@@ -113,7 +113,7 @@ def process_image(
             encode_input = resized_png
 
         res = subprocess.run(
-            [cjpegli, "-q", str(CJPEGLI_QUALITY), str(encode_input), str(new_path)],
+            [cjpegli, "-q", str(CJPEGLI_QUALITY), "--xyb", str(encode_input), str(new_path)],
             capture_output=True,
             text=True,
             check=False,
@@ -130,7 +130,7 @@ def process_image(
             )
             if sips_res.returncode == 0 and resized_png.exists() and resized_png.stat().st_size > 0:
                 res = subprocess.run(
-                    [cjpegli, "-q", str(CJPEGLI_QUALITY), str(resized_png), str(new_path)],
+                    [cjpegli, "-q", str(CJPEGLI_QUALITY), "--xyb", str(resized_png), str(new_path)],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -183,8 +183,9 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(
         description=(
-            f"Recursively convert .png/.jpg/.jpeg images (> 300 KiB) to JPEG via cjpegli -q {CJPEGLI_QUALITY} "
-            "(max 1400px preserving aspect ratio), keeping whichever file is smaller."
+            f"Recursively convert .png (all sizes) and .jpg/.jpeg (> 500 KiB) images to JPEG via "
+            f"cjpegli -q {CJPEGLI_QUALITY} --xyb (max {MAX_DIMENSION}px preserving aspect ratio), "
+            "keeping whichever file is smaller."
         )
     )
     parser.add_argument(
