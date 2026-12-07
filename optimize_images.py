@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Recursively optimize .png, .jpg, and .jpeg files (case-insensitive) via `cjpegli -q 90 --xyb`:
+Recursively optimize .png, .jpg, and .jpeg files (case-insensitive) via `cjpegli -q 90`
+(with optional `--xyb` flag):
 - Skips .jpg/.jpeg files <= 500 KiB (no size floor for .png).
 - Keeps original dimensions if both width and height <= 2000; otherwise resizes
   to max 2000px (preserving aspect ratio) via `sips` before encoding with `cjpegli`.
@@ -65,6 +66,7 @@ def process_image(
     max_dim: int = MAX_DIMENSION,
     min_jpg_kib: int = MIN_JPG_SIZE_BYTES // 1024,
     quality: int = CJPEGLI_QUALITY,
+    xyb: bool = False,
 ) -> str:
     """Process one image file. Returns 'optimized', 'kept', 'skipped', or 'error'."""
     rel_src = image_path.relative_to(root)
@@ -86,9 +88,11 @@ def process_image(
 
     width, height = dims
     resize = width > max_dim or height > max_dim
+    cjpegli_flags = ["-q", str(quality), *(("--xyb",) if xyb else ())]
+    cjpegli_desc = " ".join(["cjpegli", *cjpegli_flags])
 
     if dry_run:
-        resize_note = f"resize to max {max_dim}px + cjpegli -q {quality} --xyb" if resize else f"keep {width}x{height} + cjpegli -q {quality} --xyb"
+        resize_note = f"resize to max {max_dim}px + {cjpegli_desc}" if resize else f"keep {width}x{height} + {cjpegli_desc}"
         print(f"[DRY RUN] Would convert ({resize_note}) on {rel_src}")
         return "optimized"
 
@@ -117,7 +121,7 @@ def process_image(
             encode_input = resized_png
 
         res = subprocess.run(
-            [cjpegli, "-q", str(quality), "--xyb", str(encode_input), str(new_path)],
+            [cjpegli, *cjpegli_flags, str(encode_input), str(new_path)],
             capture_output=True,
             text=True,
             check=False,
@@ -134,7 +138,7 @@ def process_image(
             )
             if sips_res.returncode == 0 and resized_png.exists() and resized_png.stat().st_size > 0:
                 res = subprocess.run(
-                    [cjpegli, "-q", str(quality), "--xyb", str(resized_png), str(new_path)],
+                    [cjpegli, *cjpegli_flags, str(resized_png), str(new_path)],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -188,8 +192,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
             f"Recursively convert .png (all sizes) and .jpg/.jpeg (> 500 KiB) images to JPEG via "
-            f"cjpegli -q {CJPEGLI_QUALITY} --xyb (max {MAX_DIMENSION}px preserving aspect ratio), "
-            "keeping whichever file is smaller."
+            f"cjpegli -q {CJPEGLI_QUALITY} (max {MAX_DIMENSION}px preserving aspect ratio; pass --xyb "
+            "for XYB colorspace), keeping whichever file is smaller."
         )
     )
     parser.add_argument(
@@ -215,6 +219,11 @@ def main() -> int:
         type=int,
         default=CJPEGLI_QUALITY,
         help=f"cjpegli quality 1-100 (default: {CJPEGLI_QUALITY})",
+    )
+    parser.add_argument(
+        "--xyb",
+        action="store_true",
+        help="Encode using XYB colorspace with embedded ICC profile (default: standard YCbCr)",
     )
     parser.add_argument(
         "--dry-run",
@@ -269,6 +278,7 @@ def main() -> int:
             max_dim=args.max_dim,
             min_jpg_kib=args.min_jpg_kib,
             quality=args.quality,
+            xyb=args.xyb,
         )
         if status == "optimized":
             optimized += 1

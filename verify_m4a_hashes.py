@@ -6,11 +6,11 @@
 # ]
 # ///
 """
-Recursively scan .m4a and .mp3 files:
-- Computes the 40-char hex SHA-1 hash of the compressed audio packets via
+Recursively scan .m4a, .mp3, and .aiff/.aif files:
+- Computes the 40-char hex SHA-1 hash of the audio packets via
   `ffmpeg -c:a copy -hash sha160 -f hash -`.
 - For .m4a: reads/writes `----:com.apple.iTunes:lib_packet_sha1` (UTF-8 hex string).
-- For .mp3: reads/writes ID3 `TXXX:lib_packet_sha1` (UTF-8 hex string).
+- For .mp3 and .aiff/.aif: reads/writes ID3 `TXXX:lib_packet_sha1` (UTF-8 hex string).
 - If the hash tag is missing, writes it; if already present, verifies it.
 - Prints equal count in green and mismatched count + paths in red at the end.
 """
@@ -25,20 +25,21 @@ import subprocess
 import sys
 from pathlib import Path
 
+from mutagen.aiff import AIFF
 from mutagen.id3 import ID3, ID3NoHeaderError, TXXX
 from mutagen.mp4 import AtomDataType, MP4, MP4FreeForm
 
-AUDIO_EXTENSIONS = {".m4a", ".mp3"}
+AUDIO_EXTENSIONS = {".m4a", ".mp3", ".aiff", ".aif"}
 MP4_HASH_KEY = "----:com.apple.iTunes:lib_packet_sha1"
-MP3_HASH_DESC = "lib_packet_sha1"
-MP3_HASH_FRAME_KEY = f"TXXX:{MP3_HASH_DESC}"
+ID3_HASH_DESC = "lib_packet_sha1"
+ID3_HASH_FRAME_KEY = f"TXXX:{ID3_HASH_DESC}"
 ANSI_GREEN = "\033[32m"
 ANSI_RED = "\033[31m"
 ANSI_RESET = "\033[0m"
 
 
 def find_audio_files(root: Path) -> list[Path]:
-    """Recursively find .m4a and .mp3 files under root, skipping hidden files/folders."""
+    """Recursively find .m4a, .mp3, and .aiff/.aif files under root, skipping hidden files/folders."""
     audio_files: list[Path] = []
     for current_dir, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if not d.startswith("."))
@@ -85,7 +86,7 @@ def compute_packet_sha1_hex(ffmpeg: str, audio_path: Path) -> str:
 
 def process_file(ffmpeg: str, audio_path: Path, dry_run: bool) -> tuple[str, Path, str | None]:
     """
-    Inspect or write lib_packet_sha1 on an .m4a or .mp3 file.
+    Inspect or write lib_packet_sha1 on an .m4a, .mp3, or .aiff/.aif file.
     Returns (status, path, error_detail) where status is one of:
     'written', 'equal', 'mismatch', 'error'.
     """
@@ -116,7 +117,7 @@ def process_file(ffmpeg: str, audio_path: Path, dry_run: bool) -> tuple[str, Pat
             except ID3NoHeaderError:
                 tags = ID3()
 
-            existing_frame = tags.get(MP3_HASH_FRAME_KEY)
+            existing_frame = tags.get(ID3_HASH_FRAME_KEY)
             stored_hex = (
                 str(existing_frame.text[0]).strip().lower()
                 if existing_frame is not None and getattr(existing_frame, "text", None)
@@ -125,8 +126,28 @@ def process_file(ffmpeg: str, audio_path: Path, dry_run: bool) -> tuple[str, Pat
 
             if not stored_hex:
                 if not dry_run:
-                    tags.add(TXXX(encoding=3, desc=MP3_HASH_DESC, text=[current_hex]))
+                    tags.add(TXXX(encoding=3, desc=ID3_HASH_DESC, text=[current_hex]))
                     tags.save(audio_path)
+                return "written", audio_path, None
+
+            return ("equal" if current_hex == stored_hex else "mismatch"), audio_path, None
+
+        if ext in {".aiff", ".aif"}:
+            aiff = AIFF(audio_path)
+            existing_frame = aiff.tags.get(ID3_HASH_FRAME_KEY) if aiff.tags else None
+            stored_hex = (
+                str(existing_frame.text[0]).strip().lower()
+                if existing_frame is not None and getattr(existing_frame, "text", None)
+                else ""
+            )
+
+            if not stored_hex:
+                if not dry_run:
+                    if aiff.tags is None:
+                        aiff.add_tags()
+                    assert aiff.tags is not None
+                    aiff.tags.add(TXXX(encoding=3, desc=ID3_HASH_DESC, text=[current_hex]))
+                    aiff.save()
                 return "written", audio_path, None
 
             return ("equal" if current_hex == stored_hex else "mismatch"), audio_path, None
@@ -145,7 +166,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Recursively write missing lib_packet_sha1 packet SHA-1 tags (.m4a: lib_packet_sha1, "
-            ".mp3: TXXX:lib_packet_sha1) via ffmpeg, and verify existing hash tags."
+            ".mp3/.aiff/.aif: TXXX:lib_packet_sha1) via ffmpeg, and verify existing hash tags."
         )
     )
     parser.add_argument(
@@ -168,7 +189,7 @@ def main() -> int:
 
     audio_files = find_audio_files(root)
     if not audio_files:
-        print("No .m4a or .mp3 files found.")
+        print("No .m4a, .mp3, or .aiff/.aif files found.")
         return 0
 
     with ThreadPoolExecutor() as pool:

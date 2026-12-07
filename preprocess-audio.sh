@@ -33,7 +33,7 @@ if [[ -n "$MUSIC_DIR" ]]; then
   export MUSIC_DIR
 fi
 
-echo "Preprocessing audio (AAC True VBR: vbrq=$VBRQ, MUSIC_DIR=${MUSIC_DIR:-~/Music})"
+# echo "Preprocessing audio (AAC True VBR: vbrq=$VBRQ, MUSIC_DIR=${MUSIC_DIR:-~/Music})"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -45,7 +45,9 @@ uv run "$SCRIPT_DIR/extract_flac_covers.py"
 python3 "$SCRIPT_DIR/normalize_cover_images.py"
 python3 "$SCRIPT_DIR/optimize_images.py" --max-dim 2160
 
-uv run "$SCRIPT_DIR/convert_lossless_to_aac.py" --vbrq "$VBRQ"
+# uv run "$SCRIPT_DIR/convert_lossless_to_aac.py" --vbrq "$VBRQ"
+
+uv run "$SCRIPT_DIR/convert_lossless_to_alac_and_aiff.py"
 
 uv run "$SCRIPT_DIR/embed_and_trash_cover.py"
 

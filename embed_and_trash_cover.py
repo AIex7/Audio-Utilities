@@ -6,7 +6,7 @@
 # ]
 # ///
 """
-Recursively find directories containing .mp3/.m4a files and exactly one image file
+Recursively find directories containing .mp3/.m4a/.aiff/.aif files and exactly one image file
 (.jpeg, .png, .jpg, case-insensitive). Embeds the image into each audio file using
 mutagen, and trashes the image if all embeddings succeed.
 """
@@ -20,20 +20,21 @@ import subprocess
 import sys
 from pathlib import Path
 
+from mutagen.aiff import AIFF
 from mutagen.id3 import APIC
 from mutagen.mp3 import MP3
 from mutagen.mp4 import MP4, MP4Cover
 
-AUDIO_EXTENSIONS = {".mp3", ".m4a"}
+AUDIO_EXTENSIONS = {".mp3", ".m4a", ".aiff", ".aif"}
 IMAGE_EXTENSIONS = {".jpeg", ".png", ".jpg"}
 
 
 def embed_image(audio_path: Path, image_bytes: bytes, is_png: bool) -> bool:
-    """Embed image_bytes into an .mp3 or .m4a file, replacing any existing cover art."""
+    """Embed image_bytes into an .mp3, .m4a, or .aiff/.aif file, replacing any existing cover art."""
     ext = audio_path.suffix.lower()
     try:
-        if ext == ".mp3":
-            audio = MP3(audio_path)
+        if ext in {".mp3", ".aiff", ".aif"}:
+            audio = MP3(audio_path) if ext == ".mp3" else AIFF(audio_path)
             if audio.tags is None:
                 audio.add_tags()
             audio.tags.delall("APIC")
@@ -117,7 +118,7 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(
         description=(
-            "Recursively find folders with .mp3/.m4a files and exactly one image "
+            "Recursively find folders with .mp3/.m4a/.aiff/.aif files and exactly one image "
             "(.jpeg/.png/.jpg), embed it with mutagen, and trash the image."
         )
     )
