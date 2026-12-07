@@ -43,7 +43,7 @@ python3 "$SCRIPT_DIR/split_cue_flac.py"
 
 uv run "$SCRIPT_DIR/extract_flac_covers.py"
 python3 "$SCRIPT_DIR/normalize_cover_images.py"
-python3 "$SCRIPT_DIR/optimize_images.py" --max-dim 2160
+python3 "$SCRIPT_DIR/optimize_images.py" --max-dim 2160 --min-jpg-kib 1000
 
 # uv run "$SCRIPT_DIR/convert_lossless_to_aac.py" --vbrq "$VBRQ"
 
